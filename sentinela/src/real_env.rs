@@ -23,7 +23,7 @@ use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
-use tsunagu::exec::{BoundedRun, OnTimeout};
+use tsunagu::exec::{BoundedRun, OnTimeout, PollAction, Progress};
 use url::Url;
 
 /// The nix system profile whose generation number a switch advances.
@@ -538,12 +538,23 @@ impl RealEnv {
         } else {
             run.error_wedge("error:", err_quiet)
         };
-        run.run(cmd)
-            .map_err(|e| {
+        let stall = std::time::Duration::from_secs(self.cfg.build_stall_seconds);
+        let ran = if verb == "switch" || stall.is_zero() {
+            run.run(cmd)
+        } else {
+            let mut watch = StallWatch::new(stall);
+            let path = PathBuf::from(&self.cfg.build_stall_path);
+            run.run_observed(cmd, &mut |p: &Progress| {
+                watch.observe(p.elapsed, store_mark(&path))
+            })
+        };
+        ran.map_err(|e| {
+            stalled_build(verb, &e).unwrap_or_else(|| {
                 exec_err(self.cfg.rebuild_binary(), &e, |msg| {
                     Self::rebuild_err(verb, msg)
                 })
             })
+        })
     }
 
     /// Anchor an activating subprocess: a writable cwd and its own process
@@ -1439,6 +1450,71 @@ fn rebuild_argv(
 /// keeps its existing semantics unchanged — only the ENOENT case is lifted
 /// out. See [`EnvError::ToolMissing`] for the rio measurement that motivated
 /// separating them at all.
+pub(crate) const STALL_MARKER: &str = "made no store progress for";
+
+pub(crate) const NIX_INTERRUPTED: &str = "error: interrupted by the user";
+
+#[derive(Debug)]
+pub(crate) struct StallWatch {
+    bound: std::time::Duration,
+    mark: Option<SystemTime>,
+    moved_at: std::time::Duration,
+}
+
+impl StallWatch {
+    pub(crate) fn new(bound: std::time::Duration) -> Self {
+        Self {
+            bound,
+            mark: None,
+            moved_at: std::time::Duration::ZERO,
+        }
+    }
+
+    pub(crate) fn observe(&mut self, elapsed: std::time::Duration, mark: Option<SystemTime>) -> PollAction {
+        if mark.is_none() || mark != self.mark {
+            self.mark = mark;
+            self.moved_at = elapsed;
+            return PollAction::Continue;
+        }
+        if elapsed.saturating_sub(self.moved_at) >= self.bound {
+            return PollAction::KillGroup(
+                [STALL_MARKER, " ", &self.bound.as_secs().to_string(), "s"].concat(),
+            );
+        }
+        PollAction::Continue
+    }
+}
+
+fn store_mark(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+pub(crate) fn interruption_of(code: Option<i32>, tail: &str) -> Option<sentinela_core::Interruption> {
+    match code {
+        None | Some(129 | 130 | 137 | 143) => Some(sentinela_core::Interruption::Signal),
+        Some(_) if tail.contains(NIX_INTERRUPTED) => Some(sentinela_core::Interruption::Signal),
+        Some(_) => None,
+    }
+}
+
+pub(crate) fn build_failure(code: Option<i32>, tail: String) -> EnvError {
+    match interruption_of(code, &tail) {
+        Some(cause) => EnvError::BuildInterrupted { cause, detail: tail },
+        None => EnvError::BuildFailed(tail),
+    }
+}
+
+pub(crate) fn stalled_build(verb: &str, e: &std::io::Error) -> Option<EnvError> {
+    let msg = e.to_string();
+    (verb != "switch"
+        && msg.contains(tsunagu::exec::OBSERVER_MARKER)
+        && msg.contains(STALL_MARKER))
+    .then(|| EnvError::BuildInterrupted {
+        cause: sentinela_core::Interruption::Stalled,
+        detail: msg,
+    })
+}
+
 fn exec_err(tool: &str, e: &std::io::Error, fallback: impl FnOnce(String) -> EnvError) -> EnvError {
     if e.kind() == std::io::ErrorKind::NotFound {
         EnvError::ToolMissing {
@@ -2144,6 +2220,64 @@ mod tests {
     }
 
     #[test]
+    fn a_build_stopped_by_a_signal_is_interrupted_and_a_red_build_is_still_failed() {
+        use sentinela_core::Interruption;
+        assert_eq!(interruption_of(None, ""), Some(Interruption::Signal));
+        assert_eq!(interruption_of(Some(143), "x"), Some(Interruption::Signal));
+        assert_eq!(interruption_of(Some(130), "x"), Some(Interruption::Signal));
+        assert_eq!(
+            interruption_of(Some(1), "jiff> 0 0 0\nerror: interrupted by the user"),
+            Some(Interruption::Signal)
+        );
+        assert_eq!(interruption_of(Some(1), "error: Cannot build 'x.drv'."), None);
+        assert_eq!(
+            build_failure(Some(1), "error: interrupted by the user".into()),
+            EnvError::BuildInterrupted {
+                cause: Interruption::Signal,
+                detail: "error: interrupted by the user".into()
+            }
+        );
+        assert_eq!(
+            build_failure(Some(1), "error: builder failed".into()),
+            EnvError::BuildFailed("error: builder failed".into())
+        );
+    }
+
+    #[test]
+    fn a_build_with_no_store_progress_past_the_bound_is_killed_as_stalled() {
+        let bound = std::time::Duration::from_secs(100);
+        let s = |n| std::time::Duration::from_secs(n);
+        let t0 = Some(UNIX_EPOCH + s(1));
+        let t1 = Some(UNIX_EPOCH + s(2));
+        let mut w = StallWatch::new(bound);
+        assert_eq!(w.observe(s(0), t0), PollAction::Continue);
+        assert_eq!(w.observe(s(99), t0), PollAction::Continue);
+        assert_eq!(w.observe(s(99), t1), PollAction::Continue, "progress resets the clock");
+        assert_eq!(w.observe(s(198), t1), PollAction::Continue);
+        match w.observe(s(199), t1) {
+            PollAction::KillGroup(why) => assert!(why.contains(STALL_MARKER), "{why}"),
+            PollAction::Continue => panic!("a store that stopped moving for the bound is a stall"),
+        }
+
+        let mut blind = StallWatch::new(bound);
+        for n in [0, 100, 1000, 10_000] {
+            assert_eq!(blind.observe(s(n), None), PollAction::Continue, "an unreadable store never kills");
+        }
+
+        let killed = std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            ["run ", tsunagu::exec::OBSERVER_MARKER, " ", STALL_MARKER, " 100s\ncurl 0 0 0"].concat(),
+        );
+        assert!(matches!(
+            stalled_build("build", &killed),
+            Some(EnvError::BuildInterrupted { cause: sentinela_core::Interruption::Stalled, .. })
+        ));
+        assert_eq!(stalled_build("switch", &killed), None);
+        let deadline = std::io::Error::new(std::io::ErrorKind::TimedOut, "run timed out after 5400s");
+        assert_eq!(stalled_build("build", &deadline), None, "the deadline stays a failure");
+    }
+
+    #[test]
     fn a_rebuild_that_blew_its_deadline_stays_a_build_or_switch_failure() {
         // The split must be NARROW. `OnTimeout` returns `ErrorKind::TimedOut`
         // through the same `Result`, and a hang must keep feeding the cooldown
@@ -2738,7 +2872,8 @@ impl RebuildDriver for ShellDriver<'_> {
         if out.status.success() {
             Ok(())
         } else {
-            Err(EnvError::BuildFailed(
+            Err(build_failure(
+                out.status.code(),
                 String::from_utf8_lossy(&out.stderr).trim().to_owned(),
             ))
         }

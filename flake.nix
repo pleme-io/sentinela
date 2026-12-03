@@ -12,6 +12,16 @@
     src = ./.;
     member = "sentinela"; # the deployable bin; the other 2 members are libraries
     variants.sui-driver.specFile = "Cargo.sui-driver.build-spec.json";
+    tests.cargo = {
+      nativeBuildInputs = [ "git" ];
+      env = { NO_COLOR = "1"; };
+      runs = [
+        {
+          args = [ "--workspace" "--no-fail-fast" ];
+          harnessArgs = [ "--skip" "run_git_runs_git_in_its_own_group_so_a_timeout_kills_the_whole_tree" ];
+        }
+      ];
+    };
     module = {
       description = "sentinela — the Darwin GitOps node-sync daemon (Mac peer of comin)";
     };

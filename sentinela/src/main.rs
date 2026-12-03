@@ -625,6 +625,9 @@ fn log_outcome(outcome: &TickOutcome) {
         TickOutcome::BuildFailed { rev, error } => {
             tracing::error!(rev = rev.short(), %error, "build failed");
         }
+        TickOutcome::BuildInterrupted { rev, cause, error } => {
+            tracing::warn!(rev = rev.short(), %cause, %error, "build interrupted; the next tick builds again");
+        }
         TickOutcome::SwitchFailed { rev, error } => {
             tracing::error!(rev = rev.short(), %error, "switch failed");
         }

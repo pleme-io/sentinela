@@ -117,6 +117,11 @@ pub enum TickOutcome {
         /// The build error message.
         error: String,
     },
+    BuildInterrupted {
+        rev: Rev,
+        cause: crate::env::Interruption,
+        error: String,
+    },
     /// A newer HEAD landed during the build; the built rev was deferred,
     /// not activated. The newer rev deploys next tick.
     Deferred {
@@ -279,6 +284,7 @@ impl TickOutcome {
             Self::Unresolvable => "unresolvable",
             Self::ProbeError { .. } => "probeError",
             Self::BuildFailed { .. } => "buildFailed",
+            Self::BuildInterrupted { .. } => "buildInterrupted",
             Self::Deferred { .. } => "deferred",
             Self::ReprobeInconclusive { .. } => "reprobeInconclusive",
             Self::SwitchFailed { .. } => "switchFailed",
@@ -325,6 +331,7 @@ impl TickOutcome {
             | Self::Unresolvable
             | Self::ProbeError { .. }
             | Self::BuildFailed { .. }
+            | Self::BuildInterrupted { .. }
             | Self::Deferred { .. }
             | Self::ReprobeInconclusive { .. }
             | Self::SwitchFailed { .. }
@@ -419,6 +426,7 @@ impl TickOutcome {
             | Self::Unresolvable
             | Self::ProbeError { .. }
             | Self::BuildFailed { .. }
+            | Self::BuildInterrupted { .. }
             | Self::ReprobeInconclusive { .. }
             | Self::SwitchFailed { .. }
             | Self::Deployed { .. }
@@ -475,6 +483,7 @@ impl TickOutcome {
             | Self::Settling { rev, .. }
             | Self::BusyDeferred { head: rev, .. }
             | Self::BuildFailed { rev, .. }
+            | Self::BuildInterrupted { rev, .. }
             | Self::SwitchFailed { rev, .. }
             | Self::SwitchDeferred { rev, .. }
             | Self::BuildDeferred { rev, .. }
@@ -884,6 +893,17 @@ impl Sentinela {
             if let EnvError::BuildBusy(holder) = e {
                 tracing::info!(rev = target.short(), holder = %holder, "build deferred: the host build lock is held");
                 return TickOutcome::BuildDeferred { rev: target, holder };
+            }
+            if let EnvError::BuildInterrupted { cause, .. } = &e
+                && !self.cfg.interrupted_build_is_failure
+            {
+                let cause = *cause;
+                self.state = State::Idle;
+                return TickOutcome::BuildInterrupted {
+                    rev: target,
+                    cause,
+                    error: e.to_string(),
+                };
             }
             self.record_plan(env, &target, crate::env::PlanOutcome::Failed, &e.to_string());
             let head = target.clone();
@@ -1865,6 +1885,7 @@ mod tests {
             head_quiet_max_seconds: 0,
             build_newer_after_deferral: true,
             hold_when_ahead: false,
+            interrupted_build_is_failure: false,
         }
     }
 
@@ -3724,6 +3745,57 @@ mod tests {
             *env.plan_records.borrow(),
             vec![("/nix/store/c".to_owned(), crate::env::PlanOutcome::Activated)]
         );
+    }
+
+    fn interrupted(cause: crate::env::Interruption) -> EnvError {
+        EnvError::BuildInterrupted {
+            cause,
+            detail: "error: interrupted by the user".into(),
+        }
+    }
+
+    #[test]
+    fn an_interrupted_build_is_no_failure_and_the_next_tick_builds_again() {
+        for cause in [crate::env::Interruption::Signal, crate::env::Interruption::Stalled] {
+            let env = MockEnv::with_probes(vec![Ok(Some(rev(1))), Ok(Some(rev(1))), Ok(Some(rev(1)))]);
+            env.push_plan(Ok(crate::env::PlanVerdict::Proceed {
+                key: Some("github:o/r/1#h".into()),
+            }));
+            env.set_build_result(Err(interrupted(cause)));
+            let mut s = Sentinela::new(cfg());
+            let out = s.tick(&env);
+            assert!(
+                matches!(&out, TickOutcome::BuildInterrupted { rev: r, cause: c, .. } if *r == rev(1) && *c == cause),
+                "{cause}: {out:?}"
+            );
+            assert_eq!(out.kind(), "buildInterrupted");
+            assert!(env.plan_records.borrow().is_empty(), "{cause}: the planner learns no failure");
+            assert!(env.chain().head().is_none(), "{cause}: no failure receipt");
+            assert_eq!(s.state(), &State::Idle, "{cause}: no cooldown");
+
+            env.set_build_result(Ok(()));
+            assert!(matches!(s.tick(&env), TickOutcome::Deployed { .. }), "{cause}");
+            assert_eq!(*env.builds.borrow(), vec![rev(1), rev(1)]);
+        }
+    }
+
+    #[test]
+    fn interrupted_build_is_failure_restores_the_failure_reading() {
+        let env = MockEnv::with_probes(vec![Ok(Some(rev(1)))]);
+        env.push_plan(Ok(crate::env::PlanVerdict::Proceed {
+            key: Some("github:o/r/1#h".into()),
+        }));
+        env.set_build_result(Err(interrupted(crate::env::Interruption::Signal)));
+        let mut s = Sentinela::new(LoopConfig {
+            interrupted_build_is_failure: true,
+            ..cfg()
+        });
+        assert!(matches!(s.tick(&env), TickOutcome::BuildFailed { .. }));
+        assert_eq!(
+            *env.plan_records.borrow(),
+            vec![("github:o/r/1#h".to_owned(), crate::env::PlanOutcome::Failed)]
+        );
+        assert!(matches!(s.state(), State::CoolingDown { .. }));
     }
 
     #[test]

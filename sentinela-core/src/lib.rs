@@ -32,7 +32,7 @@ pub use busy::{BusyDeferral, BusyGate, BusyOverride, BusyReading, ProbeReading};
 pub use checks::{
     CheckResult, CheckState, ChecksVerdict, GreenPolicy, RevisionPolicy, verdict as checks_verdict,
 };
-pub use env::{BuildProgress, EnvError, GitopsEnv, Heartbeat, LoopConfig, Phase, PlanOutcome, PlanVerdict, RebuildDriver};
+pub use env::{BuildProgress, EnvError, GitopsEnv, Heartbeat, Interruption, LoopConfig, Phase, PlanOutcome, PlanVerdict, RebuildDriver};
 pub use fsm::{Sentinela, State, TickOutcome};
 pub use probation::{HealthProbe, ProbeCheck, ProbeFailure, ProbeFault, Probation, RollbackPolicy};
 pub use receipt::{

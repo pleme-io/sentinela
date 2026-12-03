@@ -366,6 +366,9 @@ pub struct SentinelaConfig {
     /// while a downstream `jq` held the tree open, so the reason was on disk
     /// almost immediately and nothing was ever going to read it.
     pub build_error_quiet_seconds: u64,
+    pub build_stall_seconds: u64,
+    pub build_stall_path: String,
+    pub interrupted_build_is_failure: bool,
     /// Seconds a `darwin-rebuild switch` may run before the daemon stops
     /// waiting. The child is deliberately NOT killed — it may be
     /// mid-activation, and killing it there is how a machine ends up half
@@ -795,6 +798,8 @@ pub const DEFAULT_BUILD_SILENCE_SECONDS: u64 = 30 * 60;
 /// specific enough to afford it.
 pub const DEFAULT_BUILD_ERROR_QUIET_SECONDS: u64 = 60;
 
+pub const DEFAULT_BUILD_STALL_PATH: &str = "/nix/store";
+
 impl Default for SentinelaConfig {
     fn default() -> Self {
         <Self as shikumi::TieredConfig>::prescribed_default()
@@ -860,6 +865,7 @@ impl SentinelaConfig {
             head_quiet_max_seconds: self.head_quiet_max_seconds,
             build_newer_after_deferral: self.build_newer_after_deferral,
             hold_when_ahead: self.hold_when_ahead,
+            interrupted_build_is_failure: self.interrupted_build_is_failure,
         }
     }
 
@@ -913,6 +919,9 @@ impl shikumi::TieredConfig for SentinelaConfig {
             build_timeout_seconds: 0,
             build_silence_seconds: 0,
             build_error_quiet_seconds: 0,
+            build_stall_seconds: 0,
+            build_stall_path: DEFAULT_BUILD_STALL_PATH.to_owned(),
+            interrupted_build_is_failure: false,
             switch_timeout_seconds: 0,
             git_timeout_seconds: 0,
             rebuild_tool: RebuildTool::DarwinRebuild,
@@ -952,6 +961,9 @@ impl shikumi::TieredConfig for SentinelaConfig {
             build_timeout_seconds: DEFAULT_BUILD_TIMEOUT_SECONDS,
             build_silence_seconds: DEFAULT_BUILD_SILENCE_SECONDS,
             build_error_quiet_seconds: DEFAULT_BUILD_ERROR_QUIET_SECONDS,
+            build_stall_seconds: 0,
+            build_stall_path: DEFAULT_BUILD_STALL_PATH.to_owned(),
+            interrupted_build_is_failure: false,
             switch_timeout_seconds: DEFAULT_SWITCH_TIMEOUT_SECONDS,
             git_timeout_seconds: DEFAULT_GIT_TIMEOUT_SECONDS,
             rebuild_tool: RebuildTool::DarwinRebuild,
@@ -1113,6 +1125,21 @@ mod tests {
     }
 
     #[test]
+    fn the_stall_bound_is_off_by_default_and_interruptions_are_no_failure() {
+        let d = SentinelaConfig::prescribed_default();
+        assert_eq!(d.build_stall_seconds, 0);
+        assert_eq!(d.build_stall_path, "/nix/store");
+        assert!(!d.loop_config().interrupted_build_is_failure);
+        let on: SentinelaConfig = serde_yaml::from_str(
+            r#"{"build_stall_seconds":1800,"build_stall_path":"/s","interrupted_build_is_failure":true}"#,
+        )
+        .unwrap();
+        assert_eq!(on.build_stall_seconds, 1800);
+        assert_eq!(on.build_stall_path, "/s");
+        assert!(on.loop_config().interrupted_build_is_failure);
+    }
+
+    #[test]
     fn hold_when_ahead_is_on_by_default_and_the_off_switch_reaches_the_loop() {
         assert!(SentinelaConfig::prescribed_default().loop_config().hold_when_ahead);
         let absent: SentinelaConfig = serde_yaml::from_str(r#"{"head_quiet_seconds":600}"#).unwrap();
@@ -1146,6 +1173,9 @@ mod tests {
             build_timeout_seconds: 5400,
             build_silence_seconds: 1800,
             build_error_quiet_seconds: 60,
+            build_stall_seconds: 1800,
+            build_stall_path: "/nix/store".to_owned(),
+            interrupted_build_is_failure: true,
             switch_timeout_seconds: 1800,
             git_timeout_seconds: 120,
             rebuild_tool: RebuildTool::NixosRebuild,

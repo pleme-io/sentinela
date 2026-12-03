@@ -59,6 +59,8 @@ pub enum EnvError {
     /// `darwin-rebuild build` failed for the rev.
     #[error("build failed: {0}")]
     BuildFailed(String),
+    #[error("build interrupted ({cause}): {detail}")]
+    BuildInterrupted { cause: Interruption, detail: String },
     /// `darwin-rebuild switch` failed for the rev.
     #[error("switch failed: {0}")]
     SwitchFailed(String),
@@ -100,6 +102,21 @@ pub enum EnvError {
     HistoryFailed(String),
     #[error("planner unavailable: {0}")]
     PlannerBlind(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Interruption {
+    Signal,
+    Stalled,
+}
+
+impl std::fmt::Display for Interruption {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Signal => "signal",
+            Self::Stalled => "stalled",
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -323,6 +340,7 @@ pub struct LoopConfig {
     /// after a fresh `head_quiet_seconds`. `false` makes every HEAD wait.
     pub build_newer_after_deferral: bool,
     pub hold_when_ahead: bool,
+    pub interrupted_build_is_failure: bool,
 }
 
 impl Default for LoopConfig {
@@ -350,6 +368,7 @@ impl Default for LoopConfig {
             head_quiet_max_seconds: 0,
             build_newer_after_deferral: true,
             hold_when_ahead: true,
+            interrupted_build_is_failure: false,
         }
     }
 }
