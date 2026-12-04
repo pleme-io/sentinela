@@ -74,6 +74,8 @@ pub enum EnvError {
     SwitchBusy(String),
     #[error("build deferred: another build holds the host build lock ({0})")]
     BuildBusy(String),
+    #[error("hand switch refused: {0}")]
+    HandSwitchRefused(String),
     /// Reading or writing the receipt chain failed.
     #[error("receipt store io: {0}")]
     ReceiptIo(String),

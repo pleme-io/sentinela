@@ -233,6 +233,22 @@ impl Default for BuildLockConfig {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+pub struct HandSwitchConfig {
+    pub require_on_branch: String,
+    pub lock_wait_seconds: u64,
+}
+
+impl Default for HandSwitchConfig {
+    fn default() -> Self {
+        Self {
+            require_on_branch: "main".to_owned(),
+            lock_wait_seconds: 1800,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct PlannerConfig {
     pub enabled: bool,
     pub command: String,
@@ -403,6 +419,7 @@ pub struct SentinelaConfig {
     pub planner: PlannerConfig,
     pub switch_lock: SwitchLockConfig,
     pub build_lock: BuildLockConfig,
+    pub hand_switch: HandSwitchConfig,
     /// Health-gated rollback after each activation. OFF in both tiers, so an
     /// existing config that never mentions it behaves exactly as before.
     pub rollback: RollbackConfig,
@@ -929,6 +946,7 @@ impl shikumi::TieredConfig for SentinelaConfig {
             planner: PlannerConfig::default(),
             switch_lock: SwitchLockConfig::default(),
             build_lock: BuildLockConfig::default(),
+            hand_switch: HandSwitchConfig::default(),
             rollback: RollbackConfig {
                 enabled: false,
                 window_seconds: 0,
@@ -971,6 +989,7 @@ impl shikumi::TieredConfig for SentinelaConfig {
             planner: PlannerConfig::default(),
             switch_lock: SwitchLockConfig::default(),
             build_lock: BuildLockConfig::default(),
+            hand_switch: HandSwitchConfig::default(),
             // Off. Shipping it on would change what every node does on its
             // next deploy; a node opts in.
             rollback: RollbackConfig::default(),
@@ -1183,6 +1202,7 @@ mod tests {
             planner: PlannerConfig::default(),
             switch_lock: SwitchLockConfig::default(),
             build_lock: BuildLockConfig::default(),
+            hand_switch: HandSwitchConfig::default(),
             rollback: RollbackConfig::default(),
             defer_while: DeferWhileConfig::default(),
             revision_policy: RevisionPolicyConfig::Head,
@@ -1278,6 +1298,19 @@ defer_while:
         let cfg = from_yaml("build_lock:\n  enabled: true\n  path: /tmp/x.lock\n");
         assert!(cfg.build_lock.enabled);
         assert_eq!(cfg.build_lock.path, "/tmp/x.lock");
+    }
+
+    #[test]
+    fn a_hand_switch_requires_main_and_waits_a_bounded_half_hour_unless_configured() {
+        use shikumi::TieredConfig;
+        for cfg in [SentinelaConfig::prescribed_default(), SentinelaConfig::bare()] {
+            assert_eq!(cfg.hand_switch.require_on_branch, "main");
+            assert_eq!(cfg.hand_switch.lock_wait_seconds, 1800);
+        }
+        let cfg = from_yaml("hand_switch:\n  require_on_branch: trunk\n  lock_wait_seconds: 60\n");
+        assert_eq!(cfg.hand_switch.require_on_branch, "trunk");
+        assert_eq!(cfg.hand_switch.lock_wait_seconds, 60);
+        assert!(serde_yaml::from_str::<SentinelaConfig>("hand_switch:\n  lock_wiat_seconds: 1\n").is_err());
     }
 
     #[test]

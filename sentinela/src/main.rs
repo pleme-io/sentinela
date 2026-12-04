@@ -67,6 +67,13 @@ enum Cmd {
         /// The generation number (`/nix/var/nix/profiles/system-<N>-link`).
         generation: u64,
     },
+    /// Build and switch to one named rev by hand: refused unless the rev is on
+    /// `hand_switch.require_on_branch`, and run under the host build lock,
+    /// waiting at most `hand_switch.lock_wait_seconds` for it.
+    HandSwitch {
+        /// The full 40-hex commit to build and activate.
+        rev: String,
+    },
 }
 
 fn main() -> std::process::ExitCode {
@@ -93,6 +100,28 @@ fn main() -> std::process::ExitCode {
         Cmd::Probe => probe(&cfg),
         Cmd::TickOnce => tick_once(&cfg),
         Cmd::RollbackTo { generation } => rollback_to(&cfg, generation),
+        Cmd::HandSwitch { rev } => hand_switch(&cfg, &rev),
+    }
+}
+
+fn hand_switch(cfg: &SentinelaConfig, rev: &str) -> std::process::ExitCode {
+    let rev = match sentinela_core::Rev::parse(rev) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("hand switch refused: {e}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+    let env = RealEnv::new(cfg.clone());
+    match env.hand_switch(&rev, &mut |m: &str| eprintln!("{m}")) {
+        Ok(g) => {
+            println!("running generation {g} at {rev}");
+            std::process::ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::ExitCode::FAILURE
+        }
     }
 }
 

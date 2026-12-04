@@ -311,18 +311,20 @@ impl RealEnv {
         // retry loop.
         // The most network-exposed call in the whole tick: an actual object
         // transfer from a remote we do not control. Bounded like the rest.
+        self.fetch_into_mirror(&mirror, &self.cfg.rev_probe.branch, "probe")?;
+        Ok(mirror)
+    }
+
+    fn fetch_into_mirror(&self, mirror: &Path, branch: &str, local: &str) -> Result<(), EnvError> {
         let fetch = self.run_git(
             {
                 let mut c = Command::new("git");
                 c.arg("--git-dir")
-                    .arg(&mirror)
+                    .arg(mirror)
                     .arg("fetch")
                     .arg("--quiet")
-                    .arg(&url)
-                    .arg(format!(
-                        "+refs/heads/{}:refs/heads/probe",
-                        self.cfg.rev_probe.branch
-                    ));
+                    .arg(self.probe_url())
+                    .arg(format!("+refs/heads/{branch}:refs/heads/{local}"));
                 self.apply_git_auth(&mut c);
                 c
             },
@@ -333,8 +335,7 @@ impl RealEnv {
                 String::from_utf8_lossy(&fetch.stderr).trim().to_owned(),
             ));
         }
-
-        Ok(mirror)
+        Ok(())
     }
 
     /// The driver for this node's configured rebuild tool.
@@ -1037,6 +1038,78 @@ impl GitopsEnv for RealEnv {
 }
 
 impl RealEnv {
+    pub fn hand_switch(&self, rev: &Rev, announce: &mut dyn FnMut(&str)) -> Result<Generation, EnvError> {
+        self.refuse_off_branch(rev)?;
+        let _host = self.build_guard_waiting(
+            std::time::Duration::from_secs(self.cfg.hand_switch.lock_wait_seconds),
+            std::time::Duration::from_secs(5),
+            announce,
+        )?;
+        announce(&format!("building {rev} under the host build lock"));
+        self.driver()?.build(&self.flake_ref(rev))?;
+        announce(&format!("switching to {rev}"));
+        self.switch(rev)
+    }
+
+    fn refuse_off_branch(&self, rev: &Rev) -> Result<(), EnvError> {
+        let branch = &self.cfg.hand_switch.require_on_branch;
+        let mirror = self.sync_mirror()?;
+        self.fetch_into_mirror(&mirror, branch, "hand-switch-base")?;
+        let out = self.run_git(
+            {
+                let mut c = Command::new("git");
+                c.arg("--git-dir")
+                    .arg(&mirror)
+                    .arg("merge-base")
+                    .arg("--is-ancestor")
+                    .arg(rev.as_str())
+                    .arg("refs/heads/hand-switch-base");
+                self.apply_git_auth(&mut c);
+                c
+            },
+            EnvError::AncestryFailed,
+        )?;
+        match out.status.code() {
+            Some(0) => Ok(()),
+            Some(1) => Err(EnvError::HandSwitchRefused(format!("{rev} is not on {branch}"))),
+            _ => Err(EnvError::HandSwitchRefused(format!(
+                "{rev} is not on {branch}: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ))),
+        }
+    }
+
+    fn build_guard_waiting(
+        &self,
+        wait: std::time::Duration,
+        poll: std::time::Duration,
+        announce: &mut dyn FnMut(&str),
+    ) -> Result<Option<File>, EnvError> {
+        let start = std::time::Instant::now();
+        let mut last_holder = String::new();
+        loop {
+            match self.build_guard() {
+                Err(EnvError::BuildBusy(holder)) => {
+                    if start.elapsed() >= wait {
+                        return Err(EnvError::BuildBusy(format!(
+                            "{holder}; waited {}s, the hand switch's bound (hand_switch.lock_wait_seconds)",
+                            wait.as_secs()
+                        )));
+                    }
+                    if holder != last_holder {
+                        announce(&format!(
+                            "waiting up to {}s for the host build lock, held by {holder}",
+                            wait.as_secs()
+                        ));
+                        last_holder = holder;
+                    }
+                    std::thread::sleep(poll);
+                }
+                other => return other,
+            }
+        }
+    }
+
     fn build_guard(&self) -> Result<Option<File>, EnvError> {
         if !self.cfg.build_lock.enabled {
             return Ok(None);
@@ -1927,6 +2000,84 @@ mod tests {
         assert!(FileExt::try_lock_exclusive(&File::open(&path).unwrap()).is_err(), "and held for the build");
         drop(held);
         assert!(FileExt::try_lock_exclusive(&File::open(&path).unwrap()).is_ok(), "and released after it");
+    }
+
+    #[test]
+    fn a_hand_switch_waits_for_the_host_build_lock_within_its_bound_and_then_takes_it() {
+        use fs4::fs_std::FileExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("host-build.lock");
+        let holder = File::options().create(true).truncate(false).write(true).open(&path).unwrap();
+        FileExt::try_lock_exclusive(&holder).unwrap();
+        std::fs::write(&path, "pid 1 · formigueiro gate").unwrap();
+        let env = RealEnv::new(SentinelaConfig {
+            build_lock: sentinela_config::BuildLockConfig {
+                enabled: true,
+                path: path.to_string_lossy().into_owned(),
+            },
+            ..SentinelaConfig::default()
+        });
+        let mut said = Vec::new();
+        let bounded = env.build_guard_waiting(
+            std::time::Duration::from_millis(50),
+            std::time::Duration::from_millis(10),
+            &mut |m: &str| said.push(m.to_owned()),
+        );
+        match bounded {
+            Err(EnvError::BuildBusy(why)) => {
+                assert!(why.contains("formigueiro gate"), "{why}");
+                assert!(why.contains("lock_wait_seconds"), "{why}");
+            }
+            other => panic!("a held lock past the bound is BuildBusy, got {:?}", other.map(|f| f.is_some())),
+        }
+        assert_eq!(said.len(), 1, "the holder is named once, not per poll: {said:?}");
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            FileExt::unlock(&holder).unwrap();
+        });
+        let held = env
+            .build_guard_waiting(
+                std::time::Duration::from_secs(5),
+                std::time::Duration::from_millis(10),
+                &mut |_: &str| {},
+            )
+            .unwrap()
+            .expect("the lock is taken once its holder lets go");
+        releaser.join().unwrap();
+        assert!(FileExt::try_lock_exclusive(&File::open(&path).unwrap()).is_err(), "and held for the build and switch");
+        drop(held);
+    }
+
+    #[test]
+    fn a_hand_switch_refuses_a_rev_off_the_required_branch() {
+        let _fork_free = fork_free();
+        let d = tempfile::tempdir().unwrap();
+        let remote = d.path().join("remote");
+        let state = d.path().join("state");
+        std::fs::create_dir_all(&remote).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        git_in(&remote, &["init", "-q"]);
+        git_in(&remote, &["commit", "-q", "--no-verify", "--allow-empty", "-m", "on main"]);
+        let on_main = Rev::parse(&git_in(&remote, &["rev-parse", "HEAD"])).unwrap();
+        git_in(&remote, &["branch", "promoted"]);
+        git_in(&remote, &["checkout", "-q", "-b", "side"]);
+        git_in(&remote, &["commit", "-q", "--no-verify", "--allow-empty", "-m", "never merged"]);
+        let off_main = Rev::parse(&git_in(&remote, &["rev-parse", "HEAD"])).unwrap();
+        git_in(&remote, &["checkout", "-q", "main"]);
+        let env = RealEnv::new(SentinelaConfig {
+            state_dir: state.to_string_lossy().into_owned(),
+            rev_probe: sentinela_config::RevProbeConfig {
+                git_url: ["file://", &remote.to_string_lossy()].concat(),
+                branch: "promoted".to_owned(),
+                token_file: None,
+            },
+            ..SentinelaConfig::default()
+        });
+        assert_eq!(env.refuse_off_branch(&on_main), Ok(()));
+        match env.refuse_off_branch(&off_main) {
+            Err(EnvError::HandSwitchRefused(why)) => assert!(why.contains("is not on main"), "{why}"),
+            other => panic!("a rev off main is refused, got {other:?}"),
+        }
     }
 
     #[test]
