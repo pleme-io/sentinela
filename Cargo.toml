@@ -26,6 +26,9 @@ thiserror = "2"
 tracing = "0.1"
 blake3 = "1"
 
+[workspace.metadata.substrate.tests]
+native-build-inputs = ["procps"]
+
 [workspace.lints.clippy]
 pedantic = { level = "warn", priority = -1 }
 

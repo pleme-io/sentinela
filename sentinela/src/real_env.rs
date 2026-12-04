@@ -2502,6 +2502,19 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    fn tool(name: &str) -> String {
+        std::env::var_os("PATH")
+            .map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
+            .unwrap_or_default()
+            .into_iter()
+            .chain(["/usr/bin", "/bin"].map(std::path::PathBuf::from))
+            .map(|dir| dir.join(name))
+            .find(|p| p.is_file())
+            .unwrap_or_else(|| panic!("{name} is on neither PATH nor /usr/bin nor /bin"))
+            .to_string_lossy()
+            .into_owned()
+    }
+
     #[test]
     fn the_sui_mode_selects_the_driver() {
         let with = |tool: sentinela_config::RebuildTool, mode: sentinela_config::SuiMode| {
@@ -2634,8 +2647,9 @@ mod tests {
         let _fork_free = fork_free();
         let d = tempfile::tempdir().unwrap();
         let env = env_with_state(d.path());
+        let ps = tool("ps");
         let pgid_of = |pid: &str| {
-            let o = std::process::Command::new("/bin/ps")
+            let o = std::process::Command::new(&ps)
                 .args(["-o", "pgid=", "-p", pid])
                 .output()
                 .unwrap();
@@ -2646,7 +2660,7 @@ mod tests {
             .run_git(
                 {
                     let mut c = std::process::Command::new("/bin/sh");
-                    c.args(["-c", "/bin/ps -o pgid= -p $$"]);
+                    c.args(["-c", &format!("{ps} -o pgid= -p $$")]);
                     c
                 },
                 EnvError::ProbeFailed,
@@ -2905,6 +2919,7 @@ mod tests {
         let _fork_free = fork_free();
         let d = tempfile::tempdir().unwrap();
         let env = env_with_state(d.path());
+        let (t, f) = (tool("true"), tool("false"));
         let probe = |argv: &[&str], expect_exit| HealthProbe {
             name: "p".to_owned(),
             check: ProbeCheck::Command {
@@ -2913,8 +2928,8 @@ mod tests {
                 timeout_seconds: 10,
             },
         };
-        assert_eq!(env.run_health_probe(&probe(&["/usr/bin/true"], 0)), Ok(()));
-        assert_eq!(env.run_health_probe(&probe(&["/usr/bin/false"], 1)), Ok(()), "expect_exit is honoured");
+        assert_eq!(env.run_health_probe(&probe(&[t.as_str()], 0)), Ok(()));
+        assert_eq!(env.run_health_probe(&probe(&[f.as_str()], 1)), Ok(()), "expect_exit is honoured");
         let e = env
             .run_health_probe(&probe(&["/bin/sh", "-c", "echo no route to host; exit 3"], 0))
             .unwrap_err();
@@ -2933,6 +2948,7 @@ mod tests {
         let _fork_free = fork_free();
         let d = tempfile::tempdir().unwrap();
         let env = env_with_state(d.path());
+        let (t, f, sleep) = (tool("true"), tool("false"), tool("sleep"));
         let probe = |argv: &[&str], expect_exit, timeout_seconds| HealthProbe {
             name: "p".to_owned(),
             check: ProbeCheck::Command {
@@ -2942,19 +2958,19 @@ mod tests {
             },
         };
         assert_eq!(
-            env.read_probe(&probe(&["/usr/bin/true"], 0, 10)),
+            env.read_probe(&probe(&[t.as_str()], 0, 10)),
             ProbeReading::Matched
         );
         assert!(matches!(
-            env.read_probe(&probe(&["/usr/bin/false"], 0, 10)),
+            env.read_probe(&probe(&[f.as_str()], 0, 10)),
             ProbeReading::Unmatched { evidence } if evidence.starts_with("exit 1 (expected 0)")
         ));
         assert_eq!(
-            env.read_probe(&probe(&["/usr/bin/false"], 1, 10)),
+            env.read_probe(&probe(&[f.as_str()], 1, 10)),
             ProbeReading::Matched
         );
         assert!(matches!(
-            env.read_probe(&probe(&["/usr/bin/true"], 1, 10)),
+            env.read_probe(&probe(&[t.as_str()], 1, 10)),
             ProbeReading::Unmatched { .. }
         ));
         assert_eq!(
@@ -2964,7 +2980,7 @@ mod tests {
             }
         );
         assert!(matches!(
-            env.read_probe(&probe(&["/bin/sleep", "30"], 0, 1)),
+            env.read_probe(&probe(&[sleep.as_str(), "30"], 0, 1)),
             ProbeReading::TimedOut { .. }
         ));
         assert!(matches!(
@@ -2983,7 +2999,7 @@ mod tests {
         let r = env.run_health_probe(&HealthProbe {
             name: "slow".to_owned(),
             check: ProbeCheck::Command {
-                argv: vec!["/bin/sleep".to_owned(), "30".to_owned()],
+                argv: vec![tool("sleep"), "30".to_owned()],
                 expect_exit: 0,
                 timeout_seconds: 1,
             },
