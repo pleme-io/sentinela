@@ -10,11 +10,12 @@
 //! wrappers over them. No `format!` of any argv (fleet TYPED-EMISSION
 //! ban): argv pieces are `concat`'d or built with typed builders.
 
-use sentinela_config::SentinelaConfig;
+use sentinela_config::{DeploySourceConfig, SentinelaConfig};
 use sentinela_core::{CheckResult, CheckState};
 use sentinela_core::{
     BuildProgress, EnvError, Generation, GitopsEnv, HealthProbe, Heartbeat, PlanOutcome,
-    PlanVerdict, ProbeCheck, ProbeFault, ProbeReading, RebuildDriver, ReceiptChain, Rev,
+    PathRefusal, PlanVerdict, ProbeCheck, ProbeFault, ProbeReading, RebuildDriver, ReceiptChain,
+    Rev, StorePath,
 };
 use std::fs::File;
 use std::io::Write as _;
@@ -60,13 +61,17 @@ const REBUILD_LOCK_PATH: &str = sentinela_config::LEGACY_REBUILD_LOCK_PATH;
 /// at `<state_dir>/receipts.json`.
 pub struct RealEnv {
     cfg: SentinelaConfig,
+    realised: std::sync::Mutex<Option<(Rev, StorePath)>>,
 }
 
 impl RealEnv {
     /// Build from the loaded config.
     #[must_use]
     pub fn new(cfg: SentinelaConfig) -> Self {
-        Self { cfg }
+        Self {
+            cfg,
+            realised: std::sync::Mutex::new(None),
+        }
     }
 
     /// Where the receipt chain lives. **YAML**, and now named so.
@@ -719,6 +724,10 @@ impl GitopsEnv for RealEnv {
 
     fn build(&self, rev: &Rev) -> Result<(), EnvError> {
         let _host = self.build_guard()?;
+        if let DeployTarget::StorePath(path) = self.deploy_target(rev) {
+            self.remember(rev, path);
+            return Ok(());
+        }
         // Through the driver seam, not `run_rebuild` directly: this is the
         // one axis an in-process sui driver replaces, and everything else in
         // this impl (probe, chain, generation read) stays shared.
@@ -768,6 +777,18 @@ impl GitopsEnv for RealEnv {
         // because fixing it would require holding the lock in a child we
         // deliberately orphan.
         let _lock = self.switch_guard()?;
+        let path = self.remembered(rev).or_else(|| match self.deploy_target(rev) {
+            DeployTarget::StorePath(p) => Some(p),
+            DeployTarget::Flake { .. } => None,
+        });
+        if let Some(path) = path {
+            self.run_activation(
+                &path_switch_steps(ActivationPlatform::current(), &path),
+                "switch",
+                EnvError::SwitchFailed,
+            )?;
+            return Ok(current_generation().unwrap_or(Generation(0)));
+        }
         self.driver()?.switch(&self.flake_ref(rev))?;
         // Read the new generation from the system profile symlink; a
         // parse miss is non-fatal (the switch succeeded) — record 0.
@@ -904,27 +925,11 @@ impl GitopsEnv for RealEnv {
                 [&link, " no longer exists — was it garbage-collected?"].concat(),
             ));
         }
-        for step in rollback_steps(ActivationPlatform::current(), generation) {
-            let Some((program, args)) = step.argv.split_first() else {
-                continue;
-            };
-            let mut cmd = Command::new(program);
-            cmd.args(args);
-            cmd.envs(step.env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
-            self.anchor_activation(&mut cmd);
-            let capture = self.rebuild_capture_path("rollback");
-            let (timeout, on_timeout) = self.activation_bound();
-            let out = BoundedRun::new(&capture)
-                .timeout(timeout)
-                .on_timeout(on_timeout)
-                .run(cmd)
-                .map_err(|e| exec_err(program, &e, EnvError::RollbackFailed))?;
-            if !out.status.success() {
-                return Err(EnvError::RollbackFailed(
-                    [program.as_str(), ": ", String::from_utf8_lossy(&out.stderr).trim()].concat(),
-                ));
-            }
-        }
+        self.run_activation(
+            &rollback_steps(ActivationPlatform::current(), generation),
+            "rollback",
+            EnvError::RollbackFailed,
+        )?;
         // Every step exiting 0 is not the proof; the machine running the
         // restored generation is.
         match current_generation() {
@@ -1038,6 +1043,135 @@ impl GitopsEnv for RealEnv {
 }
 
 impl RealEnv {
+    fn run_activation(
+        &self,
+        steps: &[RollbackStep],
+        capture: &str,
+        err: fn(String) -> EnvError,
+    ) -> Result<(), EnvError> {
+        for step in steps {
+            let Some((program, args)) = step.argv.split_first() else {
+                continue;
+            };
+            let mut cmd = Command::new(program);
+            cmd.args(args);
+            cmd.envs(step.env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+            self.anchor_activation(&mut cmd);
+            let capture = self.rebuild_capture_path(capture);
+            let (timeout, on_timeout) = self.activation_bound();
+            let out = BoundedRun::new(&capture)
+                .timeout(timeout)
+                .on_timeout(on_timeout)
+                .run(cmd)
+                .map_err(|e| exec_err(program, &e, err))?;
+            if !out.status.success() {
+                return Err(err(
+                    [program.as_str(), ": ", String::from_utf8_lossy(&out.stderr).trim()].concat(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn deploy_target(&self, rev: &Rev) -> DeployTarget {
+        let target = deploy_target(&self.cfg.deploy_source, |manifest_ref| {
+            let path = self.manifest_path(manifest_ref, rev)?;
+            self.realise(&path)?;
+            Ok(path)
+        });
+        if let DeployTarget::Flake { fallback: Some(why) } = &target {
+            tracing::warn!(rev = %rev, reason = %why, "sentinela: no store path to deploy, evaluating the flake");
+        }
+        target
+    }
+
+    fn remember(&self, rev: &Rev, path: StorePath) {
+        if let Ok(mut slot) = self.realised.lock() {
+            *slot = Some((rev.clone(), path));
+        }
+    }
+
+    fn remembered(&self, rev: &Rev) -> Option<StorePath> {
+        let slot = self.realised.lock().ok()?;
+        slot.as_ref().filter(|(r, _)| r == rev).map(|(_, p)| p.clone())
+    }
+
+    fn manifest_path(&self, manifest_ref: &str, rev: &Rev) -> Result<StorePath, PathRefusal> {
+        let unreadable = |e: EnvError| PathRefusal::NoManifest(e.to_string());
+        let mirror = self.sync_mirror().map_err(unreadable)?;
+        let fetch = self
+            .run_git(
+                {
+                    let mut c = Command::new("git");
+                    c.arg("--git-dir")
+                        .arg(&mirror)
+                        .arg("fetch")
+                        .arg("--quiet")
+                        .arg(self.probe_url())
+                        .arg(["+", manifest_ref, ":", manifest_ref].concat());
+                    self.apply_git_auth(&mut c);
+                    c
+                },
+                EnvError::ProbeFailed,
+            )
+            .map_err(unreadable)?;
+        if !fetch.status.success() {
+            return Err(PathRefusal::NoManifest(
+                String::from_utf8_lossy(&fetch.stderr).trim().to_owned(),
+            ));
+        }
+        let note = self
+            .run_git(
+                {
+                    let mut c = Command::new("git");
+                    c.arg("--git-dir")
+                        .arg(&mirror)
+                        .arg("notes")
+                        .arg("--ref")
+                        .arg(manifest_ref)
+                        .arg("show")
+                        .arg(rev.as_str());
+                    self.apply_git_auth(&mut c);
+                    c
+                },
+                EnvError::ProbeFailed,
+            )
+            .map_err(unreadable)?;
+        if !note.status.success() {
+            return Err(PathRefusal::NoManifest(rev.as_str().to_owned()));
+        }
+        let path = sentinela_core::deploy_path_for(
+            &String::from_utf8_lossy(&note.stdout),
+            rev,
+            &self.cfg.hostname,
+        )?;
+        if ActivationPlatform::current() == ActivationPlatform::Nixos {
+            sentinela_core::nixos_toplevel_of(&path, &self.cfg.hostname)?;
+        }
+        Ok(path)
+    }
+
+    fn realise(&self, path: &StorePath) -> Result<(), PathRefusal> {
+        let refuse = |why: String| PathRefusal::Unrealisable {
+            path: path.as_str().to_owned(),
+            why,
+        };
+        let mut cmd = Command::new("nix-store");
+        cmd.arg("--realise").arg(path.as_str()).env("NIX_REMOTE", "daemon");
+        cmd.current_dir(self.rebuild_cwd());
+        cmd.process_group(0);
+        let out = BoundedRun::new(&self.rebuild_capture_path("realise"))
+            .timeout(std::time::Duration::from_secs(self.cfg.build_timeout_seconds))
+            .on_timeout(OnTimeout::KillGroup)
+            .run(cmd)
+            .map_err(|e| refuse(e.to_string()))?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(refuse(String::from_utf8_lossy(&out.stderr).trim().to_owned()))
+        }
+    }
+
     pub fn hand_switch(&self, rev: &Rev, announce: &mut dyn FnMut(&str)) -> Result<Generation, EnvError> {
         self.refuse_off_branch(rev)?;
         let _host = self.build_guard_waiting(
@@ -1411,6 +1545,45 @@ fn rollback_steps(platform: ActivationPlatform, generation: Generation) -> Vec<R
                 env: vec![("NIXOS_NO_CHECK".to_owned(), "1".to_owned())],
             },
         ],
+    }
+}
+
+fn path_switch_steps(platform: ActivationPlatform, path: &StorePath) -> Vec<RollbackStep> {
+    let top = path.as_str();
+    let step = |argv: Vec<String>| RollbackStep { argv, env: Vec::new() };
+    let set_profile = step(vec![
+        [top, "/sw/bin/nix-env"].concat(),
+        "-p".to_owned(),
+        SYSTEM_PROFILE.to_owned(),
+        "--set".to_owned(),
+        top.to_owned(),
+    ]);
+    let activate = match platform {
+        ActivationPlatform::Darwin => step(vec![[top, "/activate"].concat()]),
+        ActivationPlatform::Nixos => step(vec![
+            [top, "/bin/switch-to-configuration"].concat(),
+            "switch".to_owned(),
+        ]),
+    };
+    vec![set_profile, activate]
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DeployTarget {
+    Flake { fallback: Option<PathRefusal> },
+    StorePath(StorePath),
+}
+
+fn deploy_target(
+    source: &DeploySourceConfig,
+    resolve: impl FnOnce(&str) -> Result<StorePath, PathRefusal>,
+) -> DeployTarget {
+    match source {
+        DeploySourceConfig::Flake => DeployTarget::Flake { fallback: None },
+        DeploySourceConfig::StorePath { manifest_ref } => match resolve(manifest_ref) {
+            Ok(path) => DeployTarget::StorePath(path),
+            Err(why) => DeployTarget::Flake { fallback: Some(why) },
+        },
     }
 }
 
@@ -2786,6 +2959,65 @@ mod tests {
             for argv in argvs {
                 assert!(!argv[0].starts_with("/run/current-system"), "{argv:?}");
             }
+        }
+    }
+
+    #[test]
+    fn a_store_path_switch_sets_the_profile_to_the_path_then_activates_it_with_its_checks() {
+        let path = StorePath::parse(
+            "/nix/store/qrlp7654nqjjfirjc7rvhjh2idlnwlly-nixos-system-rio-25.11.20260630.b6018f8",
+        )
+        .unwrap();
+        let top = path.as_str().to_owned();
+        let nixos = path_switch_steps(ActivationPlatform::Nixos, &path);
+        assert_eq!(
+            nixos.iter().map(|s| s.argv.clone()).collect::<Vec<_>>(),
+            vec![
+                vec![
+                    [top.as_str(), "/sw/bin/nix-env"].concat(),
+                    "-p".to_owned(),
+                    "/nix/var/nix/profiles/system".to_owned(),
+                    "--set".to_owned(),
+                    top.clone(),
+                ],
+                vec![[top.as_str(), "/bin/switch-to-configuration"].concat(), "switch".to_owned()],
+            ]
+        );
+        assert!(nixos.iter().all(|s| s.env.is_empty()));
+        let darwin = path_switch_steps(ActivationPlatform::Darwin, &path);
+        assert_eq!(darwin[1].argv, vec![[top.as_str(), "/activate"].concat()]);
+    }
+
+    #[test]
+    fn the_flake_source_never_reads_a_manifest_and_a_store_path_source_falls_back_to_the_flake() {
+        let path = StorePath::parse(
+            "/nix/store/qrlp7654nqjjfirjc7rvhjh2idlnwlly-nixos-system-rio-25.11.20260630.b6018f8",
+        )
+        .unwrap();
+        assert_eq!(
+            deploy_target(&DeploySourceConfig::Flake, |_| panic!("the flake source read a manifest")),
+            DeployTarget::Flake { fallback: None }
+        );
+        let source = DeploySourceConfig::StorePath { manifest_ref: "refs/notes/promoted-paths".to_owned() };
+        let mut asked = String::new();
+        assert_eq!(
+            deploy_target(&source, |r| {
+                asked = r.to_owned();
+                Ok(path.clone())
+            }),
+            DeployTarget::StorePath(path.clone())
+        );
+        assert_eq!(asked, "refs/notes/promoted-paths");
+        for why in [
+            PathRefusal::NoManifest("c".repeat(40)),
+            PathRefusal::RevMismatch { wanted: "a".repeat(40), found: "b".repeat(40) },
+            PathRefusal::NoEntry { rev: "a".repeat(40), node: "rio".to_owned() },
+            PathRefusal::Unrealisable { path: path.as_str().to_owned(), why: "no substituter".to_owned() },
+        ] {
+            assert_eq!(
+                deploy_target(&source, |_| Err(why.clone())),
+                DeployTarget::Flake { fallback: Some(why) }
+            );
         }
     }
 

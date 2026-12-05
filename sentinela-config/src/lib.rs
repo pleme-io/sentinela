@@ -429,6 +429,24 @@ pub struct SentinelaConfig {
     /// Which revision may be deployed: `head` (both tiers; today's
     /// behaviour) or `{green: {required: [...]}}`.
     pub revision_policy: RevisionPolicyConfig,
+    pub deploy_source: DeploySourceConfig,
+}
+
+pub const DEFAULT_MANIFEST_REF: &str = "refs/notes/promoted-paths";
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DeploySourceConfig {
+    #[default]
+    Flake,
+    StorePath {
+        #[serde(default = "default_manifest_ref")]
+        manifest_ref: String,
+    },
+}
+
+fn default_manifest_ref() -> String {
+    DEFAULT_MANIFEST_REF.to_owned()
 }
 
 /// The `revision_policy:` section. See [`sentinela_core::RevisionPolicy`].
@@ -957,6 +975,7 @@ impl shikumi::TieredConfig for SentinelaConfig {
             },
             defer_while: DeferWhileConfig::default(),
             revision_policy: RevisionPolicyConfig::Head,
+            deploy_source: DeploySourceConfig::Flake,
         }
     }
 
@@ -996,6 +1015,7 @@ impl shikumi::TieredConfig for SentinelaConfig {
             defer_while: DeferWhileConfig::default(),
             // HEAD: today's behaviour. A node opts into `green`.
             revision_policy: RevisionPolicyConfig::Head,
+            deploy_source: DeploySourceConfig::Flake,
         }
     }
 }
@@ -1072,6 +1092,27 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn the_deploy_source_defaults_to_the_flake_and_reads_a_store_path_manifest() {
+        let flake: SentinelaConfig = serde_yaml::from_str("hostname: rio").unwrap();
+        assert_eq!(flake.deploy_source, DeploySourceConfig::Flake);
+        let path: SentinelaConfig =
+            serde_yaml::from_str(r#"{"deploy_source":{"kind":"store_path"}}"#).unwrap();
+        assert_eq!(
+            path.deploy_source,
+            DeploySourceConfig::StorePath { manifest_ref: DEFAULT_MANIFEST_REF.to_owned() }
+        );
+        let named: SentinelaConfig = serde_yaml::from_str(
+            r#"{"deploy_source":{"kind":"store_path","manifest_ref":"refs/notes/x"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            named.deploy_source,
+            DeploySourceConfig::StorePath { manifest_ref: "refs/notes/x".to_owned() }
+        );
+        assert!(serde_yaml::from_str::<SentinelaConfig>(r#"{"deploy_source":{"kind":"closure"}}"#).is_err());
     }
 
     #[test]
@@ -1206,6 +1247,7 @@ mod tests {
             rollback: RollbackConfig::default(),
             defer_while: DeferWhileConfig::default(),
             revision_policy: RevisionPolicyConfig::Head,
+            deploy_source: DeploySourceConfig::Flake,
         };
         let yaml = serde_yaml::to_string(&cfg).unwrap();
         let back: SentinelaConfig = serde_yaml::from_str(&yaml).unwrap();
