@@ -872,7 +872,7 @@ impl Sentinela {
             phase: crate::env::Phase::InFlight,
             head_rev: Some(head.clone()),
             poll_seconds: self.cfg.poll_seconds,
-            budget_seconds: None,
+            budget_seconds: env.build_budget_seconds(),
             // Published BEFORE the build starts, so there is no step to
             // report yet. A driver that streams progress overwrites this
             // pulse as it goes; one that cannot leaves it None, which reads
@@ -3825,6 +3825,25 @@ mod tests {
         let mut s = Sentinela::new(cfg());
         let _ = s.tick(&off);
         assert!(off.heartbeats.borrow().iter().all(|b| b.outcome != "planning"));
+    }
+
+    #[test]
+    fn the_building_pulse_carries_the_build_budget_the_daemon_enforces() {
+        let env = MockEnv::with_probes(vec![Ok(Some(rev(1))), Ok(Some(rev(1)))]);
+        *env.build_budget.borrow_mut() = Some(14_400);
+        let mut s = Sentinela::new(cfg());
+        let _ = s.tick(&env);
+        let beats = env.heartbeats.borrow();
+        let building: Vec<_> = beats.iter().filter(|b| b.outcome == "building").collect();
+        assert_eq!(building.len(), 1);
+        assert_eq!(building[0].phase, crate::env::Phase::InFlight);
+        assert_eq!(building[0].budget_seconds, Some(14_400));
+
+        let off = MockEnv::with_probes(vec![Ok(Some(rev(1))), Ok(Some(rev(1)))]);
+        let mut s = Sentinela::new(cfg());
+        let _ = s.tick(&off);
+        let beats = off.heartbeats.borrow();
+        assert!(beats.iter().filter(|b| b.outcome == "building").all(|b| b.budget_seconds.is_none()));
     }
 
     fn cfg_quiet(quiet: u64, max: u64) -> LoopConfig {

@@ -518,6 +518,10 @@ pub trait GitopsEnv {
     fn planning_budget_seconds(&self) -> Option<u64> {
         None
     }
+
+    fn build_budget_seconds(&self) -> Option<u64> {
+        None
+    }
 }
 
 #[cfg(any(test, feature = "mock"))]
@@ -591,6 +595,7 @@ mod mock {
         pub plan_queries: RefCell<Vec<Rev>>,
         pub plan_records: RefCell<Vec<(String, PlanOutcome)>>,
         pub planning_budget: RefCell<Option<u64>>,
+        pub build_budget: RefCell<Option<u64>>,
     }
 
     impl Default for MockEnv {
@@ -628,6 +633,7 @@ mod mock {
                 plan_queries: RefCell::new(Vec::new()),
                 plan_records: RefCell::new(Vec::new()),
                 planning_budget: RefCell::new(None),
+                build_budget: RefCell::new(None),
             }
         }
     }
@@ -871,6 +877,10 @@ mod mock {
 
         fn planning_budget_seconds(&self) -> Option<u64> {
             *self.planning_budget.borrow()
+        }
+
+        fn build_budget_seconds(&self) -> Option<u64> {
+            *self.build_budget.borrow()
         }
     }
 }

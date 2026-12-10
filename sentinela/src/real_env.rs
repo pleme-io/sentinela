@@ -1022,6 +1022,10 @@ impl GitopsEnv for RealEnv {
             .then(|| self.cfg.planner.timeout_seconds.max(1))
     }
 
+    fn build_budget_seconds(&self) -> Option<u64> {
+        build_budget(self.cfg.build_timeout_seconds, self.cfg.poll_seconds)
+    }
+
     fn record_plan(&self, key: &str, outcome: PlanOutcome, why: &str) {
         if !self.cfg.planner.enabled {
             return;
@@ -1729,6 +1733,10 @@ impl StallWatch {
         }
         PollAction::Continue
     }
+}
+
+pub(crate) fn build_budget(timeout_seconds: u64, poll_seconds: u64) -> Option<u64> {
+    (timeout_seconds > 0).then(|| timeout_seconds.saturating_add(poll_seconds.max(1)))
 }
 
 fn store_mark(path: &Path) -> Option<SystemTime> {
@@ -2565,6 +2573,13 @@ mod tests {
             build_failure(Some(1), "error: builder failed".into()),
             EnvError::BuildFailed("error: builder failed".into())
         );
+    }
+
+    #[test]
+    fn the_build_budget_is_the_deadline_the_daemon_kills_at_plus_one_poll() {
+        assert_eq!(build_budget(14_400, 60), Some(14_460));
+        assert_eq!(build_budget(1800, 0), Some(1801));
+        assert_eq!(build_budget(0, 60), None);
     }
 
     #[test]
