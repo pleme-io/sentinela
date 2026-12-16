@@ -341,6 +341,13 @@ pub struct LoopConfig {
     /// HEAD that superseded the build is built on the next tick rather than
     /// after a fresh `head_quiet_seconds`. `false` makes every HEAD wait.
     pub build_newer_after_deferral: bool,
+    /// A build that finishes against a moved HEAD activates at once when it
+    /// is an ancestor of that HEAD and a descendant of what this node last
+    /// activated, and the newer HEAD builds on the next tick, instead of the
+    /// build being thrown away. `false` defers as before and leaves landing
+    /// an ancestor to `land_ancestor_after_deferrals`. Measured on plo
+    /// 2026-12-16: `e1e6b31` built for 25 min, deferred, and its work was lost.
+    pub land_on_head_move: bool,
     pub hold_when_ahead: bool,
     pub interrupted_build_is_failure: bool,
 }
@@ -369,6 +376,7 @@ impl Default for LoopConfig {
             head_quiet_seconds: 0,
             head_quiet_max_seconds: 0,
             build_newer_after_deferral: true,
+            land_on_head_move: true,
             hold_when_ahead: true,
             interrupted_build_is_failure: false,
         }

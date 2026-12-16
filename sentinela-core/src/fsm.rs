@@ -613,6 +613,9 @@ impl Sentinela {
         if self.cfg.build_newer_after_deferral && matches!(outcome, TickOutcome::Deferred { .. }) {
             self.quiet.release();
         }
+        if self.cfg.land_on_head_move && matches!(outcome, TickOutcome::DeployedBehind { .. }) {
+            self.quiet.release();
+        }
         // ── ★ THE PULSE IS WRITTEN HERE, NOT INSIDE `tick_inner` ──────────
         // `tick_inner` has nine return points and every one of them is a
         // real outcome the operator needs counted as "the loop was alive".
@@ -1000,7 +1003,7 @@ impl Sentinela {
                 // the guard would otherwise trap us in.
                 let streak = chain.consecutive_deferrals();
                 let threshold = self.cfg.land_ancestor_after_deferrals;
-                if threshold > 0 && streak + 1 >= threshold {
+                if self.cfg.land_on_head_move || (threshold > 0 && streak + 1 >= threshold) {
                     let forward_on_branch = env.is_ancestor(&head, &newer);
                     let forward_for_node = match chain.last_activated_rev() {
                         // Nothing activated yet: any rev on the branch is
@@ -1010,12 +1013,20 @@ impl Sentinela {
                     };
                     match (forward_on_branch, forward_for_node) {
                         (Ok(true), Ok(true)) => {
-                            tracing::info!(
-                                rev = head.short(),
-                                newer = newer.short(),
-                                deferrals = streak,
-                                "starved: landing an ancestor of HEAD to make progress"
-                            );
+                            if self.cfg.land_on_head_move {
+                                tracing::info!(
+                                    rev = head.short(),
+                                    newer = newer.short(),
+                                    "HEAD moved mid-build: landing the finished build, then building HEAD"
+                                );
+                            } else {
+                                tracing::info!(
+                                    rev = head.short(),
+                                    newer = newer.short(),
+                                    deferrals = streak,
+                                    "starved: landing an ancestor of HEAD to make progress"
+                                );
+                            }
                             return self.activate(chain, env, head, Some(newer));
                         }
                         // Anything else — not an ancestor, a rollback, or an
@@ -1884,6 +1895,7 @@ mod tests {
             head_quiet_seconds: 0,
             head_quiet_max_seconds: 0,
             build_newer_after_deferral: true,
+            land_on_head_move: false,
             hold_when_ahead: false,
             interrupted_build_is_failure: false,
         }
@@ -3923,6 +3935,69 @@ mod tests {
             }
         );
         assert_eq!(*env.builds.borrow(), vec![rev(1), rev(2)]);
+    }
+
+    #[test]
+    fn a_build_behind_a_moved_head_lands_at_once_then_builds_the_newer_head() {
+        let env = MockEnv::with_probes(vec![
+            Ok(Some(rev(1))),
+            Ok(Some(rev(1))),
+            Ok(Some(rev(2))),
+            Ok(Some(rev(2))),
+            Ok(Some(rev(2))),
+        ]);
+        env.set_ancestry_result(Ok(true));
+        env.set_switch_result(Ok(Generation(7)));
+        let mut s = Sentinela::new(LoopConfig {
+            land_on_head_move: true,
+            ..cfg_quiet(600, 3600)
+        });
+        env.set_now_ms(0);
+        assert_eq!(s.tick(&env).kind(), "settling");
+        env.set_now_ms(600_000);
+        assert_eq!(
+            s.tick(&env),
+            TickOutcome::DeployedBehind {
+                rev: rev(1),
+                generation: Generation(7),
+                newer: rev(2)
+            }
+        );
+        env.set_now_ms(660_000);
+        assert_eq!(
+            s.tick(&env),
+            TickOutcome::Deployed {
+                rev: rev(2),
+                generation: Generation(7)
+            }
+        );
+        assert_eq!(*env.builds.borrow(), vec![rev(1), rev(2)]);
+        assert_eq!(*env.switches.borrow(), vec![rev(1), rev(2)]);
+    }
+
+    #[test]
+    fn landing_on_a_moved_head_still_refuses_a_force_push() {
+        let env = MockEnv::with_probes(vec![Ok(Some(rev(1))), Ok(Some(rev(2)))]);
+        env.set_ancestry_result(Ok(false));
+        let mut s = Sentinela::new(LoopConfig {
+            land_on_head_move: true,
+            ..cfg()
+        });
+        assert_eq!(s.tick(&env).kind(), "deferred");
+        assert!(env.switches.borrow().is_empty());
+    }
+
+    #[test]
+    fn landing_on_a_moved_head_off_defers_as_before() {
+        let env = MockEnv::with_probes(vec![Ok(Some(rev(1))), Ok(Some(rev(2)))]);
+        env.set_ancestry_result(Ok(true));
+        let mut s = Sentinela::new(LoopConfig {
+            land_on_head_move: false,
+            land_ancestor_after_deferrals: 2,
+            ..cfg()
+        });
+        assert_eq!(s.tick(&env).kind(), "deferred");
+        assert!(env.switches.borrow().is_empty());
     }
 
     #[test]

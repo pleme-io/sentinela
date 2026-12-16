@@ -322,6 +322,8 @@ pub struct SentinelaConfig {
     pub head_quiet_max_seconds: u64,
     /// See `sentinela_core::LoopConfig::build_newer_after_deferral`.
     pub build_newer_after_deferral: bool,
+    /// See `sentinela_core::LoopConfig::land_on_head_move`.
+    pub land_on_head_move: bool,
     pub hold_when_ahead: bool,
     /// Consecutive deferrals before the loop's health reads STARVED; fewer
     /// read as deferring. `0` and `1` call every deferral starved.
@@ -899,6 +901,7 @@ impl SentinelaConfig {
             head_quiet_seconds: self.head_quiet_seconds,
             head_quiet_max_seconds: self.head_quiet_max_seconds,
             build_newer_after_deferral: self.build_newer_after_deferral,
+            land_on_head_move: self.land_on_head_move,
             hold_when_ahead: self.hold_when_ahead,
             interrupted_build_is_failure: self.interrupted_build_is_failure,
         }
@@ -949,6 +952,7 @@ impl shikumi::TieredConfig for SentinelaConfig {
             head_quiet_seconds: 0,
             head_quiet_max_seconds: 0,
             build_newer_after_deferral: false,
+            land_on_head_move: false,
             hold_when_ahead: false,
             starved_after_deferrals: 0,
             build_timeout_seconds: 0,
@@ -993,6 +997,7 @@ impl shikumi::TieredConfig for SentinelaConfig {
             head_quiet_seconds: DEFAULT_HEAD_QUIET_SECONDS,
             head_quiet_max_seconds: DEFAULT_HEAD_QUIET_MAX_SECONDS,
             build_newer_after_deferral: true,
+            land_on_head_move: true,
             hold_when_ahead: true,
             starved_after_deferrals: DEFAULT_STARVED_AFTER_DEFERRALS,
             build_timeout_seconds: DEFAULT_BUILD_TIMEOUT_SECONDS,
@@ -1153,6 +1158,15 @@ mod tests {
     }
 
     #[test]
+    fn land_on_head_move_is_on_by_default_reaches_the_loop_and_bare_is_off() {
+        assert!(SentinelaConfig::prescribed_default().loop_config().land_on_head_move);
+        assert!(!SentinelaConfig::bare().loop_config().land_on_head_move);
+        let off: SentinelaConfig =
+            serde_yaml::from_str(r#"{"land_on_head_move":false}"#).unwrap();
+        assert!(!off.loop_config().land_on_head_move);
+    }
+
+    #[test]
     fn head_quiet_reaches_the_loop_and_bare_is_off() {
         let p = SentinelaConfig::prescribed_default().loop_config();
         assert_eq!(p.head_quiet_seconds, DEFAULT_HEAD_QUIET_SECONDS);
@@ -1228,6 +1242,7 @@ mod tests {
             head_quiet_seconds: 600,
             head_quiet_max_seconds: 3600,
             build_newer_after_deferral: true,
+            land_on_head_move: true,
             hold_when_ahead: true,
             starved_after_deferrals: 2,
             build_timeout_seconds: 5400,

@@ -627,7 +627,7 @@ fn log_outcome(outcome: &TickOutcome) {
                 rev = rev.short(),
                 generation = %generation,
                 newer = newer.short(),
-                "deployed an ancestor of HEAD to escape starvation; converging next tick"
+                "deployed an ancestor of HEAD; converging next tick"
             );
         }
         TickOutcome::Unchanged { rev } => tracing::debug!(rev = rev.short(), "unchanged"),
