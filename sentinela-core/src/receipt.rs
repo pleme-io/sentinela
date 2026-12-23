@@ -85,6 +85,25 @@ pub enum Outcome {
 }
 
 impl Outcome {
+    pub const KIND_HEALTH: &'static [(&'static str, Health)] = &[
+        ("activated", Health::Converged),
+        ("probation", Health::Converged),
+        ("verified", Health::Converged),
+        ("busy_overridden", Health::Converged),
+        ("deferred", Health::Benign),
+        ("failed", Health::Broken),
+        ("rolled_back", Health::Broken),
+        ("ahead", Health::Held),
+    ];
+
+    #[must_use]
+    pub fn health_of_kind(kind: &str) -> Option<Health> {
+        Self::KIND_HEALTH
+            .iter()
+            .find(|(k, _)| *k == kind)
+            .map(|(_, h)| *h)
+    }
+
     /// What this outcome says about the loop's health — see [`Health`].
     ///
     /// **Deliberately exhaustive: do not add a `_` arm.** The absent wildcard
@@ -558,6 +577,62 @@ impl ReceiptChain {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn one_of_every_outcome() -> Vec<Outcome> {
+        let every = vec![
+            Outcome::Activated {
+                generation: Generation(1),
+            },
+            Outcome::Failed { error: "x".into() },
+            Outcome::Deferred { newer: rev(1) },
+            Outcome::Probation {
+                generation: Generation(2),
+                previous_generation: Generation(1),
+                deadline_unix_ms: 0,
+            },
+            Outcome::Verified {
+                generation: Generation(2),
+                passes: 2,
+            },
+            Outcome::RolledBack {
+                from: Generation(2),
+                to: Generation(1),
+                probe: "p".into(),
+                evidence: "e".into(),
+            },
+            Outcome::BusyOverridden {
+                probe: "p".into(),
+                reading: crate::busy::BusyReading::Busy,
+                waited_ms: 0,
+            },
+            Outcome::Ahead { deployed: rev(2) },
+        ];
+        for o in &every {
+            match o {
+                Outcome::Activated { .. }
+                | Outcome::Failed { .. }
+                | Outcome::Deferred { .. }
+                | Outcome::Probation { .. }
+                | Outcome::Verified { .. }
+                | Outcome::RolledBack { .. }
+                | Outcome::BusyOverridden { .. }
+                | Outcome::Ahead { .. } => {}
+            }
+        }
+        every
+    }
+
+    #[test]
+    fn the_kind_table_gives_every_outcome_the_health_it_has() {
+        let every = one_of_every_outcome();
+        assert_eq!(every.len(), Outcome::KIND_HEALTH.len());
+        for o in every {
+            let wire = serde_json::to_value(&o).unwrap();
+            let kind = wire["kind"].as_str().unwrap().to_owned();
+            assert_eq!(Outcome::health_of_kind(&kind), Some(o.health()), "{kind}");
+        }
+        assert_eq!(Outcome::health_of_kind("no_such_kind"), None);
+    }
 
     fn rev(n: u8) -> Rev {
         Rev::parse(&format!("{:0>40}", format!("{n:x}"))).unwrap()
