@@ -186,6 +186,11 @@ impl RealEnv {
     ///    Nothing else in the loop ever rewrites an existing mirror, so
     ///    without this arm no future tick would ever clean it.
     ///
+    /// 3. **It is still small.** Past `mirror_max_pack_files` it is cloned
+    ///    anew. On rio 2026-12-25 it held 99 GB in 3,970 files: every fetch
+    ///    started git's own upkeep in the background, `run_git` ended that
+    ///    with the rest of the group, and its half-written pack stayed.
+    ///
     /// Deliberately conservative: any error reading the config counts as
     /// unusable. Re-cloning costs one tick; trusting a mirror we could not
     /// inspect costs the guarantee the caller is about to relax.
@@ -204,6 +209,12 @@ impl RealEnv {
             )
             .is_ok_and(|o| o.status.success());
         if !valid_repo {
+            return false;
+        }
+        let most = self.cfg.mirror_max_pack_files;
+        if most > 0
+            && std::fs::read_dir(mirror.join("objects/pack")).is_ok_and(|d| d.count() > most)
+        {
             return false;
         }
         // Read the config directly rather than shelling out again: this runs
@@ -326,6 +337,8 @@ impl RealEnv {
                 let mut c = Command::new("git");
                 c.arg("--git-dir")
                     .arg(mirror)
+                    .args(["-c", "gc.auto=0", "-c", "maintenance.auto=false"])
+                    .args(["-c", "fetch.unpackLimit=1"])
                     .arg("fetch")
                     .arg("--quiet")
                     .arg(self.probe_url())
@@ -2773,6 +2786,65 @@ mod tests {
             "the tracked branch is behind a rev activated from main"
         );
         assert_eq!(env.is_ancestor(&b, &a), Ok(false));
+    }
+
+    fn mirrored(max: usize) -> (tempfile::TempDir, RealEnv, std::path::PathBuf) {
+        let d = tempfile::tempdir().unwrap();
+        let remote = d.path().join("remote");
+        let state = d.path().join("state");
+        std::fs::create_dir_all(&remote).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+        git_in(&remote, &["init", "-q", "-b", "main"]);
+        git_in(&remote, &["commit", "-q", "--no-verify", "--allow-empty", "-m", "first"]);
+        let env = RealEnv::new(SentinelaConfig {
+            state_dir: state.to_string_lossy().into_owned(),
+            mirror_max_pack_files: max,
+            rev_probe: sentinela_config::RevProbeConfig {
+                git_url: ["file://", &remote.to_string_lossy()].concat(),
+                branch: "main".to_owned(),
+                token_file: None,
+            },
+            ..SentinelaConfig::default()
+        });
+        let mirror = env.sync_mirror().expect("the first clone");
+        (d, env, mirror)
+    }
+
+    #[test]
+    fn a_mirror_with_too_many_files_is_cloned_anew_and_zero_lets_it_grow() {
+        let _fork_free = fork_free();
+        for (max, kept) in [(20, false), (0, true)] {
+            let (_d, env, mirror) = mirrored(max);
+            let pack = mirror.join("objects/pack");
+            for n in 0..30 {
+                std::fs::write(pack.join(format!(".tmp-{n}-pack-dead.pack")), "x").unwrap();
+            }
+            env.sync_mirror().expect("a mirror that still answers");
+            assert_eq!(pack.join(".tmp-0-pack-dead.pack").exists(), kept, "max={max}");
+        }
+    }
+
+    #[test]
+    fn a_fetch_into_the_mirror_starts_no_upkeep_and_leaves_no_loose_object() {
+        let _fork_free = fork_free();
+        let (d, env, mirror) = mirrored(300);
+        let remote = d.path().join("remote");
+        git_in(&mirror, &["config", "gc.auto", "1"]);
+        git_in(&mirror, &["config", "gc.autoPackLimit", "1"]);
+        git_in(&mirror, &["config", "gc.autoDetach", "false"]);
+        git_in(&mirror, &["config", "maintenance.autoDetach", "false"]);
+        for n in 0..4 {
+            let said = format!("next {n}");
+            git_in(&remote, &["commit", "-q", "--no-verify", "--allow-empty", "-m", &said]);
+            env.sync_mirror().expect("a fetch");
+        }
+        let packs = std::fs::read_dir(mirror.join("objects/pack"))
+            .unwrap()
+            .filter(|e| e.as_ref().unwrap().path().extension().is_some_and(|x| x == "pack"))
+            .count();
+        assert!(packs >= 4, "git repacked the mirror by itself: {packs} pack(s) left");
+        let counted = git_in(&mirror, &["count-objects"]);
+        assert!(counted.starts_with("0 objects"), "loose objects are not counted by the bound: {counted}");
     }
 
     fn env_with_state(dir: &std::path::Path) -> RealEnv {

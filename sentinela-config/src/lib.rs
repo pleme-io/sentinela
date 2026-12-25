@@ -414,6 +414,10 @@ pub struct SentinelaConfig {
     /// healthy remote is sub-second, so 120s is ~100x headroom and still
     /// two polls. `0` disables the bound.
     pub git_timeout_seconds: u64,
+    /// The most files the ancestry mirror's pack directory may hold before it
+    /// is cloned anew. git's own upkeep is off in the mirror, so this is what
+    /// keeps it small. `0` disables the bound.
+    pub mirror_max_pack_files: usize,
     /// Which rebuild tool to drive. Defaults to `darwin-rebuild` so every
     /// existing config is unchanged; a NixOS node sets `nixos-rebuild`.
     pub rebuild_tool: RebuildTool,
@@ -820,6 +824,8 @@ pub const DEFAULT_BUILD_TIMEOUT_SECONDS: u64 = 90 * 60;
 /// sub-second; this is ~100x headroom and still only two polls, because a
 /// hung network read has nothing in common with a long build.
 pub const DEFAULT_GIT_TIMEOUT_SECONDS: u64 = 120;
+/// About a hundred fetches that brought something.
+pub const DEFAULT_MIRROR_MAX_PACK_FILES: usize = 300;
 /// Default switch deadline, seconds (30 min). Activation is minutes, not
 /// tens of minutes, so this can be tighter than the build bound.
 pub const DEFAULT_SWITCH_TIMEOUT_SECONDS: u64 = 30 * 60;
@@ -963,6 +969,7 @@ impl shikumi::TieredConfig for SentinelaConfig {
             interrupted_build_is_failure: false,
             switch_timeout_seconds: 0,
             git_timeout_seconds: 0,
+            mirror_max_pack_files: 0,
             rebuild_tool: RebuildTool::DarwinRebuild,
             sui: SuiConfig::default(),
             planner: PlannerConfig::default(),
@@ -1008,6 +1015,7 @@ impl shikumi::TieredConfig for SentinelaConfig {
             interrupted_build_is_failure: false,
             switch_timeout_seconds: DEFAULT_SWITCH_TIMEOUT_SECONDS,
             git_timeout_seconds: DEFAULT_GIT_TIMEOUT_SECONDS,
+            mirror_max_pack_files: DEFAULT_MIRROR_MAX_PACK_FILES,
             rebuild_tool: RebuildTool::DarwinRebuild,
             sui: SuiConfig::default(),
             planner: PlannerConfig::default(),
@@ -1253,6 +1261,7 @@ mod tests {
             interrupted_build_is_failure: true,
             switch_timeout_seconds: 1800,
             git_timeout_seconds: 120,
+            mirror_max_pack_files: 300,
             rebuild_tool: RebuildTool::NixosRebuild,
             sui: SuiConfig::default(),
             planner: PlannerConfig::default(),
