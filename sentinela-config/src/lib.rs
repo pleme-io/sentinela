@@ -233,6 +233,22 @@ impl Default for BuildLockConfig {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+pub struct BuildMemoryConfig {
+    pub need_mib: u64,
+    pub max_wait_seconds: u64,
+}
+
+impl Default for BuildMemoryConfig {
+    fn default() -> Self {
+        Self {
+            need_mib: 0,
+            max_wait_seconds: 3600,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct HandSwitchConfig {
     pub require_on_branch: String,
     pub lock_wait_seconds: u64,
@@ -425,6 +441,7 @@ pub struct SentinelaConfig {
     pub planner: PlannerConfig,
     pub switch_lock: SwitchLockConfig,
     pub build_lock: BuildLockConfig,
+    pub build_memory: BuildMemoryConfig,
     pub hand_switch: HandSwitchConfig,
     /// Health-gated rollback after each activation. OFF in both tiers, so an
     /// existing config that never mentions it behaves exactly as before.
@@ -975,6 +992,7 @@ impl shikumi::TieredConfig for SentinelaConfig {
             planner: PlannerConfig::default(),
             switch_lock: SwitchLockConfig::default(),
             build_lock: BuildLockConfig::default(),
+            build_memory: BuildMemoryConfig::default(),
             hand_switch: HandSwitchConfig::default(),
             rollback: RollbackConfig {
                 enabled: false,
@@ -1021,6 +1039,7 @@ impl shikumi::TieredConfig for SentinelaConfig {
             planner: PlannerConfig::default(),
             switch_lock: SwitchLockConfig::default(),
             build_lock: BuildLockConfig::default(),
+            build_memory: BuildMemoryConfig::default(),
             hand_switch: HandSwitchConfig::default(),
             // Off. Shipping it on would change what every node does on its
             // next deploy; a node opts in.
@@ -1267,6 +1286,7 @@ mod tests {
             planner: PlannerConfig::default(),
             switch_lock: SwitchLockConfig::default(),
             build_lock: BuildLockConfig::default(),
+            build_memory: BuildMemoryConfig::default(),
             hand_switch: HandSwitchConfig::default(),
             rollback: RollbackConfig::default(),
             defer_while: DeferWhileConfig::default(),
@@ -1351,6 +1371,16 @@ defer_while:
         assert_eq!(plan.refused[0].name, "bare");
         let typo = serde_yaml::from_str::<SentinelaConfig>("defer_while:\n  max_wiat_seconds: 1\n");
         assert!(typo.is_err(), "the section's own keys are strict");
+    }
+
+    #[test]
+    fn the_memory_a_build_waits_for_is_off_unless_a_node_says_how_much() {
+        use shikumi::TieredConfig;
+        assert_eq!(SentinelaConfig::prescribed_default().build_memory.need_mib, 0);
+        assert_eq!(SentinelaConfig::bare().build_memory.need_mib, 0);
+        let cfg = from_yaml("build_memory:\n  need_mib: 18432\n");
+        assert_eq!(cfg.build_memory.need_mib, 18432);
+        assert_eq!(cfg.build_memory.max_wait_seconds, 3600);
     }
 
     /// Off in both tiers, and absent from an existing config: nothing changes

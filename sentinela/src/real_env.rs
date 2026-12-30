@@ -62,6 +62,7 @@ const REBUILD_LOCK_PATH: &str = sentinela_config::LEGACY_REBUILD_LOCK_PATH;
 pub struct RealEnv {
     cfg: SentinelaConfig,
     realised: std::sync::Mutex<Option<(Rev, StorePath)>>,
+    short_since: std::sync::Mutex<Option<u64>>,
 }
 
 impl RealEnv {
@@ -71,6 +72,7 @@ impl RealEnv {
         Self {
             cfg,
             realised: std::sync::Mutex::new(None),
+            short_since: std::sync::Mutex::new(None),
         }
     }
 
@@ -741,6 +743,7 @@ impl GitopsEnv for RealEnv {
             self.remember(rev, path);
             return Ok(());
         }
+        self.memory_guard(available_mib())?;
         // Through the driver seam, not `run_rebuild` directly: this is the
         // one axis an in-process sui driver replaces, and everything else in
         // this impl (probe, chain, generation read) stays shared.
@@ -1273,6 +1276,24 @@ impl RealEnv {
             })
     }
 
+    fn memory_guard(&self, available: Option<u64>) -> Result<(), EnvError> {
+        let now = self.now_unix_ms();
+        let Ok(mut since) = self.short_since.lock() else {
+            return Ok(());
+        };
+        let waited = since.map_or(0, |at| now.saturating_sub(at));
+        match memory_hold(available, &self.cfg.build_memory, waited) {
+            Some(why) => {
+                since.get_or_insert(now);
+                Err(EnvError::BuildBusy(why))
+            }
+            None => {
+                *since = None;
+                Ok(())
+            }
+        }
+    }
+
     fn switch_guard(&self) -> Result<Option<File>, EnvError> {
         let path = Path::new(&self.cfg.switch_lock.path);
         if self.cfg.switch_lock.hold {
@@ -1583,6 +1604,36 @@ fn path_switch_steps(platform: ActivationPlatform, path: &StorePath) -> Vec<Roll
         ]),
     };
     vec![set_profile, activate]
+}
+
+fn meminfo_available_mib(text: &str) -> Option<u64> {
+    let line = text.lines().find_map(|l| l.strip_prefix("MemAvailable:"))?;
+    let kib: u64 = line.split_whitespace().next()?.parse().ok()?;
+    Some(kib / 1024)
+}
+
+fn available_mib() -> Option<u64> {
+    meminfo_available_mib(&std::fs::read_to_string("/proc/meminfo").ok()?)
+}
+
+fn memory_hold(
+    available: Option<u64>,
+    cfg: &sentinela_config::BuildMemoryConfig,
+    waited_ms: u64,
+) -> Option<String> {
+    let free = available?;
+    if free >= cfg.need_mib || waited_ms >= cfg.max_wait_seconds.saturating_mul(1000) {
+        return None;
+    }
+    Some(
+        [
+            "memory: ",
+            &free.to_string(),
+            " MiB free, a build here waits for ",
+            &cfg.need_mib.to_string(),
+        ]
+        .concat(),
+    )
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -2194,6 +2245,44 @@ mod tests {
         assert!(FileExt::try_lock_exclusive(&File::open(&path).unwrap()).is_err(), "and held for the build");
         drop(held);
         assert!(FileExt::try_lock_exclusive(&File::open(&path).unwrap()).is_ok(), "and released after it");
+    }
+
+    #[test]
+    fn a_build_waits_while_memory_is_short_and_never_past_its_bound() {
+        let cfg = sentinela_config::BuildMemoryConfig {
+            need_mib: 18_432,
+            max_wait_seconds: 60,
+        };
+        assert!(memory_hold(Some(18_431), &cfg, 0).unwrap().contains("18431 MiB free"));
+        assert!(memory_hold(Some(18_431), &cfg, 59_999).is_some());
+        assert_eq!(memory_hold(Some(18_431), &cfg, 60_000), None);
+        assert_eq!(memory_hold(Some(18_432), &cfg, 0), None);
+        assert_eq!(memory_hold(None, &cfg, 0), None);
+        assert_eq!(memory_hold(Some(0), &sentinela_config::BuildMemoryConfig::default(), 0), None);
+    }
+
+    #[test]
+    fn a_short_build_defers_as_busy_and_the_wait_starts_over_once_memory_returns() {
+        let env = RealEnv::new(SentinelaConfig {
+            build_memory: sentinela_config::BuildMemoryConfig {
+                need_mib: 100,
+                max_wait_seconds: 3600,
+            },
+            ..SentinelaConfig::default()
+        });
+        assert!(matches!(env.memory_guard(Some(99)), Err(EnvError::BuildBusy(_))));
+        let first = env.short_since.lock().unwrap().expect("the wait has a start");
+        assert!(env.memory_guard(Some(99)).is_err());
+        assert_eq!(*env.short_since.lock().unwrap(), Some(first));
+        assert!(env.memory_guard(Some(100)).is_ok());
+        assert_eq!(*env.short_since.lock().unwrap(), None);
+    }
+
+    #[test]
+    fn free_memory_is_read_from_the_available_line_and_an_absent_line_is_unknown() {
+        let text = "MemTotal: 31457280 kB\nMemFree: 1024 kB\nMemAvailable:   20971520 kB\n";
+        assert_eq!(meminfo_available_mib(text), Some(20_480));
+        assert_eq!(meminfo_available_mib("MemTotal: 1 kB\n"), None);
     }
 
     #[test]
