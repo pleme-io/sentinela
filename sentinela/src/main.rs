@@ -486,6 +486,9 @@ fn run(cfg: SentinelaConfig, config_path: &std::path::Path) -> std::process::Exi
     // every tick, and the transition back to healthy is announced once.
     loop {
         let outcome = sentinela.tick(&*env);
+        if !matches!(outcome, TickOutcome::BuildDeferred { .. }) {
+            env.leave_the_line();
+        }
         log_outcome(&outcome);
         checks_report.log(&outcome);
 

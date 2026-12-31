@@ -65,6 +65,8 @@ pub struct RealEnv {
     cfg: SentinelaConfig,
     realised: std::sync::Mutex<Option<(Rev, StorePath)>>,
     short_since: std::sync::Mutex<Option<u64>>,
+    /// The place of this loop's own build in the line for the build lock.
+    place: std::sync::Mutex<Option<Turn>>,
 }
 
 impl RealEnv {
@@ -75,6 +77,7 @@ impl RealEnv {
             cfg,
             realised: std::sync::Mutex::new(None),
             short_since: std::sync::Mutex::new(None),
+            place: std::sync::Mutex::new(None),
         }
     }
 
@@ -769,7 +772,7 @@ impl GitopsEnv for RealEnv {
     }
 
     fn build(&self, rev: &Rev) -> Result<(), EnvError> {
-        let _host = self.build_guard()?;
+        let _host = self.build_guard_of_the_loop()?;
         match self.deploy_target(rev) {
             DeployTarget::StorePath(path) => {
                 self.remember(rev, path);
@@ -1297,20 +1300,9 @@ impl RealEnv {
     ) -> Result<Option<File>, EnvError> {
         let start = std::time::Instant::now();
         let mut last_holder = String::new();
-        let lock = &self.cfg.build_lock;
-        // A line that can not be written to is no reason to build nothing.
-        let turn = (lock.enabled && lock.in_order)
-            .then(|| Turn::take(Path::new(&lock.path)))
-            .and_then(Result::ok);
+        let turn = self.stand_in_line();
         loop {
-            let before = turn.as_ref().and_then(|turn| turn.before().ok()).unwrap_or(0);
-            let free = if before == 0 {
-                self.build_guard()
-            } else {
-                let holder = self.build_lock_holder().unwrap_or_else(|| "nobody yet".to_owned());
-                Err(EnvError::BuildBusy(format!("{holder}, with {before} before this one")))
-            };
-            match free {
+            match self.build_guard_at(turn.as_ref()) {
                 Err(EnvError::BuildBusy(holder)) => {
                     if start.elapsed() >= wait {
                         return Err(EnvError::BuildBusy(format!(
@@ -1362,6 +1354,41 @@ impl RealEnv {
             Err(EnvError::SwitchBusy(holder)) => Some(holder),
             _ => None,
         }
+    }
+
+    /// A line that can not be written to is no reason to build nothing.
+    fn stand_in_line(&self) -> Option<Turn> {
+        let lock = &self.cfg.build_lock;
+        (lock.enabled && lock.in_order)
+            .then(|| Turn::take(Path::new(&lock.path)))
+            .and_then(Result::ok)
+    }
+
+    fn build_guard_at(&self, turn: Option<&Turn>) -> Result<Option<File>, EnvError> {
+        let before = turn.and_then(|turn| turn.before().ok()).unwrap_or(0);
+        if before == 0 {
+            return self.build_guard();
+        }
+        let holder = self.build_lock_holder().unwrap_or_else(|| "nobody yet".to_owned());
+        Err(EnvError::BuildBusy(format!("{holder}, with {before} before this one")))
+    }
+
+    /// The loop asks once a tick and does not wait, so it keeps its place from
+    /// one tick to the next. [`Self::leave_the_line`] gives it up.
+    fn build_guard_of_the_loop(&self) -> Result<Option<File>, EnvError> {
+        let mut place = self.place.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if place.is_none() {
+            *place = self.stand_in_line();
+        }
+        let held = self.build_guard_at(place.as_ref())?;
+        *place = None;
+        Ok(held)
+    }
+
+    /// After a tick that waits for no build lock: a place kept by a loop with
+    /// nothing to build would hold up everybody behind it.
+    pub fn leave_the_line(&self) {
+        *self.place.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 
     fn build_guard(&self) -> Result<Option<File>, EnvError> {
@@ -2486,6 +2513,40 @@ mod tests {
         drop(held);
         waiters.into_iter().for_each(|w| w.join().unwrap());
         assert_eq!(*took.lock().unwrap(), [0, 1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn the_loop_keeps_its_place_from_tick_to_tick_until_it_has_nothing_to_build() {
+        let _fork_free = fork_free();
+        let dir = tempfile::tempdir().unwrap();
+        let on = || {
+            RealEnv::new(SentinelaConfig {
+                build_lock: sentinela_config::BuildLockConfig {
+                    enabled: true,
+                    path: dir.path().join("host.lock").to_string_lossy().into_owned(),
+                    in_order: true,
+                },
+                ..SentinelaConfig::default()
+            })
+        };
+        let ms = std::time::Duration::from_millis;
+        let (first, the_loop, later) = (on(), on(), on());
+        let ask = |wait| later.build_guard_waiting(ms(wait), ms(1), "test", &mut |_| {});
+
+        let held = first.hold_build_lock("the first", ms(0), &mut |_| {}).unwrap();
+        assert!(the_loop.build_guard_of_the_loop().is_err());
+        drop(held);
+        assert!(ask(100).is_err(), "free, and yet the loop is before it");
+        let own = the_loop.build_guard_of_the_loop().unwrap().expect("its turn");
+        assert!(ask(20).is_err());
+        drop(own);
+        drop(ask(0).unwrap().expect("nobody is before it"));
+
+        let held = first.hold_build_lock("the first", ms(0), &mut |_| {}).unwrap();
+        assert!(the_loop.build_guard_of_the_loop().is_err());
+        drop(held);
+        the_loop.leave_the_line();
+        assert!(ask(0).unwrap().is_some(), "a loop with nothing to build is before nobody");
     }
 
     #[test]

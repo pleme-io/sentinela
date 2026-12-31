@@ -221,8 +221,7 @@ pub struct BuildLockConfig {
     pub enabled: bool,
     pub path: String,
     /// Those that wait take the lock in the order they came. Off: whoever asks
-    /// at the moment it is free. This loop's own tick never waits, so it is in
-    /// no line either way.
+    /// at the moment it is free. The loop's own build stands in the same line.
     pub in_order: bool,
 }
 
