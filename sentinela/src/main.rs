@@ -74,6 +74,20 @@ enum Cmd {
         /// The full 40-hex commit to build and activate.
         rev: String,
     },
+    /// Run one heavy command (a gate, a landing) under the host build lock,
+    /// so it never shares the machine's memory with this loop's own build.
+    /// Exits with the command's own code; with the lock off it only runs it.
+    Hold {
+        /// The name the lock shows to whoever waits for it.
+        #[arg(long = "as")]
+        name: String,
+        /// How long to wait for the lock before giving up without running.
+        #[arg(long, default_value_t = 14_400)]
+        wait_seconds: u64,
+        /// The command and its arguments, after `--`.
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
 }
 
 fn main() -> std::process::ExitCode {
@@ -101,6 +115,40 @@ fn main() -> std::process::ExitCode {
         Cmd::TickOnce => tick_once(&cfg),
         Cmd::RollbackTo { generation } => rollback_to(&cfg, generation),
         Cmd::HandSwitch { rev } => hand_switch(&cfg, &rev),
+        Cmd::Hold { name, wait_seconds, command } => hold(cfg, &name, wait_seconds, &command),
+    }
+}
+
+fn hold(
+    cfg: SentinelaConfig,
+    name: &str,
+    wait_seconds: u64,
+    command: &[String],
+) -> std::process::ExitCode {
+    let Some((program, args)) = command.split_first() else {
+        return std::process::ExitCode::FAILURE;
+    };
+    let _slot = match RealEnv::new(cfg).hold_build_lock(
+        name,
+        std::time::Duration::from_secs(wait_seconds),
+        &mut |said| tracing::info!("{said}"),
+    ) {
+        Ok(slot) => slot,
+        Err(e) => {
+            tracing::error!(error = %e, "hold: not run");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+    match std::process::Command::new(program).args(args).status() {
+        Ok(status) => {
+            use std::os::unix::process::ExitStatusExt;
+            let code = status.code().or_else(|| status.signal().map(|s| 128 + s)).unwrap_or(1);
+            std::process::ExitCode::from(u8::try_from(code).unwrap_or(1))
+        }
+        Err(e) => {
+            tracing::error!(error = %e, %program, "hold: could not start");
+            std::process::ExitCode::from(127)
+        }
     }
 }
 
@@ -848,6 +896,7 @@ fn status(cfg: &SentinelaConfig, gate: bool, json: bool) -> std::process::ExitCo
         "verification": beat.as_ref().and_then(|b| b.verification.as_ref()),
         "last_rollback": chain.last_rollback(),
         "quarantined_rev": chain.quarantined_rev().map(sentinela_core::Rev::as_str),
+        "build_lock_holder": env.build_lock_holder(),
         "busy_deferral": beat.as_ref().and_then(|b| b.busy.as_ref()),
         // The DISTILLED cause of the most recent failure. See
         // `distill_failure` — the raw receipt is mostly cascade.

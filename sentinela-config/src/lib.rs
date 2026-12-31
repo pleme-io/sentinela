@@ -1333,6 +1333,7 @@ mod rollback_tests {
 
     #[test]
     fn inert_paths_are_off_by_default_and_a_bad_entry_leaves_its_siblings() {
+        use shikumi::TieredConfig;
         assert!(SentinelaConfig::prescribed_default().inert_paths.is_empty());
         assert!(SentinelaConfig::bare().inert_paths.is_empty());
         let cfg: SentinelaConfig = serde_yaml::from_str(r#"{"inert_paths":["docs/","/"]}"#).unwrap();

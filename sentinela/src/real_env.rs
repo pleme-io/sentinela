@@ -1217,6 +1217,7 @@ impl RealEnv {
         let _host = self.build_guard_waiting(
             std::time::Duration::from_secs(self.cfg.hand_switch.lock_wait_seconds),
             std::time::Duration::from_secs(5),
+            "hand_switch.lock_wait_seconds",
             announce,
         )?;
         announce(&format!("building {rev} under the host build lock"));
@@ -1257,6 +1258,7 @@ impl RealEnv {
         &self,
         wait: std::time::Duration,
         poll: std::time::Duration,
+        bound: &str,
         announce: &mut dyn FnMut(&str),
     ) -> Result<Option<File>, EnvError> {
         let start = std::time::Instant::now();
@@ -1266,7 +1268,7 @@ impl RealEnv {
                 Err(EnvError::BuildBusy(holder)) => {
                     if start.elapsed() >= wait {
                         return Err(EnvError::BuildBusy(format!(
-                            "{holder}; waited {}s, the hand switch's bound (hand_switch.lock_wait_seconds)",
+                            "{holder}; waited {}s, the bound set by {bound}",
                             wait.as_secs()
                         )));
                     }
@@ -1281,6 +1283,38 @@ impl RealEnv {
                 }
                 other => return other,
             }
+        }
+    }
+
+    /// Take the host build lock for a command that is not this loop's, waiting
+    /// at most `wait`. `None` when this host declares no build lock.
+    ///
+    /// # Errors
+    /// [`EnvError::BuildBusy`] naming the holder when the wait ran out.
+    pub fn hold_build_lock(
+        &self,
+        name: &str,
+        wait: std::time::Duration,
+        announce: &mut dyn FnMut(&str),
+    ) -> Result<Option<File>, EnvError> {
+        let mut slot =
+            self.build_guard_waiting(wait, std::time::Duration::from_secs(1), "--wait-seconds", announce)?;
+        if let Some(file) = &mut slot {
+            stamp_holder(file, name);
+        }
+        Ok(slot)
+    }
+
+    /// Who holds the host build lock now, and since when; `None` when it is
+    /// free or this host declares none.
+    #[must_use]
+    pub fn build_lock_holder(&self) -> Option<String> {
+        if !self.cfg.build_lock.enabled {
+            return None;
+        }
+        match probe_switch_lock(Path::new(&self.cfg.build_lock.path)) {
+            Err(EnvError::SwitchBusy(holder)) => Some(holder),
+            _ => None,
         }
     }
 
@@ -1896,10 +1930,24 @@ fn acquire_switch_lock(lock_path: &Path) -> Result<File, EnvError> {
     }
     // Stamp our identity for the next waiter — including a waiting
     // operator, who should read "the daemon owns the machine right now".
-    let holder = format!("pid {} · sentinela", std::process::id());
-    let _ = file.set_len(0);
-    let _ = file.write_all(holder.as_bytes());
+    stamp_holder(&mut file, "sentinela");
     Ok(file)
+}
+
+fn stamp_holder(file: &mut File, name: &str) {
+    use std::io::Seek;
+    let since = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let holder = format!(
+        "pid {} · {name} · since {:02}:{:02} UTC",
+        std::process::id(),
+        since / 3600 % 24,
+        since / 60 % 60
+    );
+    let _ = file.set_len(0);
+    let _ = file.rewind();
+    let _ = file.write_all(holder.as_bytes());
 }
 
 fn probe_switch_lock(lock_path: &Path) -> Result<(), EnvError> {
@@ -2306,6 +2354,36 @@ mod tests {
     }
 
     #[test]
+    fn a_held_build_lock_names_its_holder_keeps_the_loop_out_and_frees_on_drop() {
+        let _fork_free = fork_free();
+        let dir = tempfile::tempdir().unwrap();
+        let on = |enabled| {
+            RealEnv::new(SentinelaConfig {
+                build_lock: sentinela_config::BuildLockConfig {
+                    enabled,
+                    path: dir.path().join("host.lock").to_string_lossy().into_owned(),
+                },
+                ..SentinelaConfig::default()
+            })
+        };
+        let zero = std::time::Duration::ZERO;
+        let env = on(true);
+        assert_eq!(env.build_lock_holder(), None);
+        let slot = env.hold_build_lock("engenho gate", zero, &mut |_| {}).unwrap();
+        assert!(slot.is_some());
+        let who = env.build_lock_holder().expect("held");
+        assert!(who.starts_with("pid ") && who.contains("· engenho gate · since "), "{who}");
+        assert!(matches!(env.build_guard(), Err(EnvError::BuildBusy(h)) if h == who));
+        assert!(matches!(
+            env.hold_build_lock("a landing", zero, &mut |_| {}),
+            Err(EnvError::BuildBusy(why)) if why.contains("--wait-seconds")
+        ));
+        drop(slot);
+        assert_eq!(env.build_lock_holder(), None, "a free lock names nobody");
+        assert!(on(false).hold_build_lock("x", zero, &mut |_| {}).unwrap().is_none());
+    }
+
+    #[test]
     fn a_hand_switch_waits_for_the_host_build_lock_within_its_bound_and_then_takes_it() {
         use fs4::fs_std::FileExt;
         let dir = tempfile::tempdir().unwrap();
@@ -2324,6 +2402,7 @@ mod tests {
         let bounded = env.build_guard_waiting(
             std::time::Duration::from_millis(50),
             std::time::Duration::from_millis(10),
+            "hand_switch.lock_wait_seconds",
             &mut |m: &str| said.push(m.to_owned()),
         );
         match bounded {
@@ -2342,6 +2421,7 @@ mod tests {
             .build_guard_waiting(
                 std::time::Duration::from_secs(5),
                 std::time::Duration::from_millis(10),
+                "hand_switch.lock_wait_seconds",
                 &mut |_: &str| {},
             )
             .unwrap()
@@ -2493,11 +2573,10 @@ mod tests {
         let path = dir.path().join("lock");
         let _first = acquire_switch_lock(&path).expect("first acquisition");
         let err = acquire_switch_lock(&path).expect_err("a held lock must defer");
-        let expected = format!("pid {} · sentinela", std::process::id());
-        assert_eq!(
-            err,
-            EnvError::SwitchBusy(expected),
-            "the holder stamp written by the first acquisition must be read back"
+        let expected = format!("pid {} · sentinela · since ", std::process::id());
+        assert!(
+            matches!(&err, EnvError::SwitchBusy(who) if who.starts_with(&expected)),
+            "the holder stamp written by the first acquisition must be read back: {err}"
         );
     }
 
