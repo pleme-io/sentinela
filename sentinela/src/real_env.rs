@@ -677,6 +677,15 @@ impl RealEnv {
 
 impl GitopsEnv for RealEnv {
     fn probe_head(&self) -> Result<Option<Rev>, EnvError> {
+        if let DeploySourceConfig::Armed { file } = &self.cfg.deploy_source {
+            return match read_armed(Path::new(file)) {
+                Ok(a) => Ok(Some(a.rev)),
+                Err(PathRefusal::NothingArmed) => {
+                    Ok(self.load_chain()?.last_activated_rev().cloned())
+                }
+                Err(why) => Err(EnvError::ProbeFailed(why.to_string())),
+            };
+        }
         let url = self.probe_url();
         let refspec = ["refs/heads/", self.cfg.rev_probe.branch.as_str()].concat();
         let out = self.run_git({ let mut c = Command::new("git");
@@ -759,9 +768,15 @@ impl GitopsEnv for RealEnv {
 
     fn build(&self, rev: &Rev) -> Result<(), EnvError> {
         let _host = self.build_guard()?;
-        if let DeployTarget::StorePath(path) = self.deploy_target(rev) {
-            self.remember(rev, path);
-            return Ok(());
+        match self.deploy_target(rev) {
+            DeployTarget::StorePath(path) => {
+                self.remember(rev, path);
+                return Ok(());
+            }
+            DeployTarget::Held(why) => {
+                return Err(EnvError::BuildBusy(["armed: ", &why.to_string()].concat()));
+            }
+            DeployTarget::Flake { .. } => {}
         }
         self.memory_guard(available_mib())?;
         // Through the driver seam, not `run_rebuild` directly: this is the
@@ -813,10 +828,16 @@ impl GitopsEnv for RealEnv {
         // because fixing it would require holding the lock in a child we
         // deliberately orphan.
         let _lock = self.switch_guard()?;
-        let path = self.remembered(rev).or_else(|| match self.deploy_target(rev) {
-            DeployTarget::StorePath(p) => Some(p),
-            DeployTarget::Flake { .. } => None,
-        });
+        let path = match self.remembered(rev) {
+            Some(p) => Some(p),
+            None => match self.deploy_target(rev) {
+                DeployTarget::StorePath(p) => Some(p),
+                DeployTarget::Flake { .. } => None,
+                DeployTarget::Held(why) => {
+                    return Err(EnvError::SwitchBusy(["armed: ", &why.to_string()].concat()));
+                }
+            },
+        };
         if let Some(path) = path {
             self.run_activation(
                 &path_switch_steps(ActivationPlatform::current(), &path),
@@ -1114,8 +1135,11 @@ impl RealEnv {
     }
 
     fn deploy_target(&self, rev: &Rev) -> DeployTarget {
-        let target = deploy_target(&self.cfg.deploy_source, |manifest_ref| {
-            let path = self.manifest_path(manifest_ref, rev)?;
+        let target = deploy_target(&self.cfg.deploy_source, |source| {
+            let path = match source {
+                PathSource::Manifest(manifest_ref) => self.manifest_path(manifest_ref, rev)?,
+                PathSource::Armed(file) => self.armed_path(Path::new(file), rev)?,
+            };
             self.realise(&path)?;
             Ok(path)
         });
@@ -1134,6 +1158,14 @@ impl RealEnv {
     fn remembered(&self, rev: &Rev) -> Option<StorePath> {
         let slot = self.realised.lock().ok()?;
         slot.as_ref().filter(|(r, _)| r == rev).map(|(_, p)| p.clone())
+    }
+
+    fn armed_path(&self, file: &Path, rev: &Rev) -> Result<StorePath, PathRefusal> {
+        let path = sentinela_core::armed_for(read_armed(file)?, rev)?;
+        if ActivationPlatform::current() == ActivationPlatform::Nixos {
+            sentinela_core::nixos_toplevel_of(&path, &self.cfg.hostname)?;
+        }
+        Ok(path)
     }
 
     fn manifest_path(&self, manifest_ref: &str, rev: &Rev) -> Result<StorePath, PathRefusal> {
@@ -1694,18 +1726,39 @@ fn memory_hold(
 enum DeployTarget {
     Flake { fallback: Option<PathRefusal> },
     StorePath(StorePath),
+    Held(PathRefusal),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PathSource<'a> {
+    Manifest(&'a str),
+    Armed(&'a str),
 }
 
 fn deploy_target(
     source: &DeploySourceConfig,
-    resolve: impl FnOnce(&str) -> Result<StorePath, PathRefusal>,
+    resolve: impl FnOnce(PathSource<'_>) -> Result<StorePath, PathRefusal>,
 ) -> DeployTarget {
     match source {
         DeploySourceConfig::Flake => DeployTarget::Flake { fallback: None },
-        DeploySourceConfig::StorePath { manifest_ref } => match resolve(manifest_ref) {
+        DeploySourceConfig::StorePath { manifest_ref } => {
+            match resolve(PathSource::Manifest(manifest_ref)) {
+                Ok(path) => DeployTarget::StorePath(path),
+                Err(why) => DeployTarget::Flake { fallback: Some(why) },
+            }
+        }
+        DeploySourceConfig::Armed { file } => match resolve(PathSource::Armed(file)) {
             Ok(path) => DeployTarget::StorePath(path),
-            Err(why) => DeployTarget::Flake { fallback: Some(why) },
+            Err(why) => DeployTarget::Held(why),
         },
+    }
+}
+
+fn read_armed(file: &Path) -> Result<sentinela_core::Armed, PathRefusal> {
+    match std::fs::read_to_string(file) {
+        Ok(text) => sentinela_core::armed_of(&text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(PathRefusal::NothingArmed),
+        Err(e) => Err(PathRefusal::Unreadable(e.to_string())),
     }
 }
 
@@ -3303,7 +3356,9 @@ mod tests {
         let mut asked = String::new();
         assert_eq!(
             deploy_target(&source, |r| {
-                asked = r.to_owned();
+                if let PathSource::Manifest(m) = r {
+                    asked = m.to_owned();
+                }
                 Ok(path.clone())
             }),
             DeployTarget::StorePath(path.clone())

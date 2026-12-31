@@ -470,6 +470,9 @@ pub enum DeploySourceConfig {
         #[serde(default = "default_manifest_ref")]
         manifest_ref: String,
     },
+    Armed {
+        file: String,
+    },
 }
 
 fn default_manifest_ref() -> String {

@@ -34,7 +34,9 @@ pub use busy::{BusyDeferral, BusyGate, BusyOverride, BusyReading, ProbeReading};
 pub use checks::{
     CheckResult, CheckState, ChecksVerdict, GreenPolicy, RevisionPolicy, verdict as checks_verdict,
 };
-pub use deploy_path::{PathRefusal, StorePath, nixos_toplevel_of, path_for as deploy_path_for};
+pub use deploy_path::{
+    Armed, PathRefusal, StorePath, armed_for, armed_of, nixos_toplevel_of, path_for as deploy_path_for,
+};
 pub use env::{BuildProgress, EnvError, GitopsEnv, Heartbeat, Interruption, LoopConfig, Phase, PlanOutcome, PlanVerdict, RebuildDriver};
 pub use inert::{InertPath, only_inert};
 pub use fsm::{Sentinela, State, TickOutcome};

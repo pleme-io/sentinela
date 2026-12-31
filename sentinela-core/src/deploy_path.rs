@@ -58,6 +58,35 @@ pub enum PathRefusal {
     ForeignToplevel { path: String, node: String },
     #[error("{path} could not be realised: {why}")]
     Unrealisable { path: String, why: String },
+    #[error("nothing is armed on this node")]
+    NothingArmed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Armed {
+    pub path: StorePath,
+    pub rev: Rev,
+}
+
+pub fn armed_of(text: &str) -> Result<Armed, PathRefusal> {
+    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+    let path = StorePath::parse(lines.next().ok_or(PathRefusal::NothingArmed)?)?;
+    let said = lines
+        .next()
+        .ok_or_else(|| PathRefusal::Unreadable("the armed system names no revision".to_owned()))?;
+    let rev = Rev::parse(said).map_err(|e| PathRefusal::Unreadable(e.to_string()))?;
+    Ok(Armed { path, rev })
+}
+
+pub fn armed_for(armed: Armed, wanted: &Rev) -> Result<StorePath, PathRefusal> {
+    if &armed.rev == wanted {
+        Ok(armed.path)
+    } else {
+        Err(PathRefusal::RevMismatch {
+            wanted: wanted.as_str().to_owned(),
+            found: armed.rev.as_str().to_owned(),
+        })
+    }
 }
 
 #[derive(Deserialize)]
