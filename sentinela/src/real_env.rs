@@ -1298,11 +1298,22 @@ impl RealEnv {
         bound: &str,
         announce: &mut dyn FnMut(&str),
     ) -> Result<Option<File>, EnvError> {
+        self.guard_waiting(wait, poll, bound, announce, &|| Company::Alone)
+    }
+
+    fn guard_waiting(
+        &self,
+        wait: std::time::Duration,
+        poll: std::time::Duration,
+        bound: &str,
+        announce: &mut dyn FnMut(&str),
+        company: &dyn Fn() -> Company,
+    ) -> Result<Option<File>, EnvError> {
         let start = std::time::Instant::now();
         let mut last_holder = String::new();
         let turn = self.stand_in_line();
         loop {
-            match self.build_guard_at(turn.as_ref()) {
+            match self.build_guard_at(turn.as_ref(), company()) {
                 Err(EnvError::BuildBusy(holder)) => {
                     if start.elapsed() >= wait {
                         return Err(EnvError::BuildBusy(format!(
@@ -1335,8 +1346,13 @@ impl RealEnv {
         wait: std::time::Duration,
         announce: &mut dyn FnMut(&str),
     ) -> Result<Option<File>, EnvError> {
-        let mut slot =
-            self.build_guard_waiting(wait, std::time::Duration::from_secs(1), "--wait-seconds", announce)?;
+        let mut slot = self.guard_waiting(
+            wait,
+            std::time::Duration::from_secs(1),
+            "--wait-seconds",
+            announce,
+            &|| Company::Beside { available: available_mib() },
+        )?;
         if let Some(file) = &mut slot {
             stamp_holder(file, name);
         }
@@ -1350,10 +1366,55 @@ impl RealEnv {
         if !self.cfg.build_lock.enabled {
             return None;
         }
-        match probe_switch_lock(Path::new(&self.cfg.build_lock.path)) {
-            Err(EnvError::SwitchBusy(holder)) => Some(holder),
-            _ => None,
+        let holders: Vec<String> = self.seats().iter().filter_map(|seat| held_by(seat)).collect();
+        (!holders.is_empty()).then(|| holders.join("; "))
+    }
+
+    /// The lock itself, then one file beside it for each further seat.
+    fn seats(&self) -> Vec<PathBuf> {
+        let lock = &self.cfg.build_lock;
+        std::iter::once(PathBuf::from(&lock.path))
+            .chain((2..=lock.seats).map(|n| PathBuf::from([&lock.path, ".", &n.to_string()].concat())))
+            .collect()
+    }
+
+    fn take_a_seat(&self, company: Company) -> Result<Option<File>, EnvError> {
+        let lock = &self.cfg.build_lock;
+        if !lock.enabled {
+            return Ok(None);
         }
+        let seats = self.seats();
+        let held: Vec<(&PathBuf, String)> =
+            seats.iter().filter_map(|seat| held_by(seat).map(|who| (seat, who))).collect();
+        if !held.is_empty() {
+            let holders = held.iter().map(|(_, who)| who.as_str()).collect::<Vec<_>>().join("; ");
+            let busy = |why: &str| Err(EnvError::BuildBusy([&holders, why].concat()));
+            let Company::Beside { available } = company else {
+                return busy("");
+            };
+            if held.len() == seats.len() {
+                return busy("");
+            }
+            if lock.beside_need_mib > 0 && available.is_none_or(|free| free < lock.beside_need_mib) {
+                return busy(&format!("; {} MiB must be free to start beside it", lock.beside_need_mib));
+            }
+            let settle = std::time::Duration::from_secs(lock.beside_after_seconds);
+            let grown = held.iter().all(|(seat, _)| {
+                fs_age(seat).is_some_and(|age| age >= settle)
+            });
+            if !grown {
+                return busy(&format!("; it has {}s to grow first", lock.beside_after_seconds));
+            }
+        }
+        let mut why = EnvError::BuildBusy("nobody yet".to_owned());
+        for seat in seats.iter().filter(|seat| !held.iter().any(|(taken, _)| taken == seat)) {
+            match acquire_switch_lock(seat) {
+                Ok(file) => return Ok(Some(file)),
+                Err(EnvError::SwitchBusy(holder)) => why = EnvError::BuildBusy(holder),
+                Err(other) => return Err(other),
+            }
+        }
+        Err(why)
     }
 
     /// A line that can not be written to is no reason to build nothing.
@@ -1364,10 +1425,14 @@ impl RealEnv {
             .and_then(Result::ok)
     }
 
-    fn build_guard_at(&self, turn: Option<&Turn>) -> Result<Option<File>, EnvError> {
+    fn build_guard_at(
+        &self,
+        turn: Option<&Turn>,
+        company: Company,
+    ) -> Result<Option<File>, EnvError> {
         let before = turn.and_then(|turn| turn.before().ok()).unwrap_or(0);
         if before == 0 {
-            return self.build_guard();
+            return self.take_a_seat(company);
         }
         let holder = self.build_lock_holder().unwrap_or_else(|| "nobody yet".to_owned());
         Err(EnvError::BuildBusy(format!("{holder}, with {before} before this one")))
@@ -1380,7 +1445,7 @@ impl RealEnv {
         if place.is_none() {
             *place = self.stand_in_line();
         }
-        let held = self.build_guard_at(place.as_ref())?;
+        let held = self.build_guard_at(place.as_ref(), Company::Alone)?;
         *place = None;
         Ok(held)
     }
@@ -1391,16 +1456,9 @@ impl RealEnv {
         *self.place.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 
+    #[cfg(test)]
     fn build_guard(&self) -> Result<Option<File>, EnvError> {
-        if !self.cfg.build_lock.enabled {
-            return Ok(None);
-        }
-        acquire_switch_lock(Path::new(&self.cfg.build_lock.path))
-            .map(Some)
-            .map_err(|e| match e {
-                EnvError::SwitchBusy(holder) => EnvError::BuildBusy(holder),
-                other => other,
-            })
+        self.take_a_seat(Company::Alone)
     }
 
     fn memory_guard(&self, available: Option<u64>) -> Result<(), EnvError> {
@@ -1991,6 +2049,25 @@ fn exec_err(tool: &str, e: &std::io::Error, fallback: impl FnOnce(String) -> Env
     }
 }
 
+/// Whether a build may share the host with one that already runs.
+#[derive(Debug, Clone, Copy)]
+enum Company {
+    Alone,
+    Beside { available: Option<u64> },
+}
+
+fn held_by(seat: &Path) -> Option<String> {
+    match probe_switch_lock(seat) {
+        Err(EnvError::SwitchBusy(holder)) => Some(holder),
+        _ => None,
+    }
+}
+
+/// How long ago the holder of `seat` wrote its name.
+fn fs_age(seat: &Path) -> Option<std::time::Duration> {
+    std::fs::metadata(seat).ok()?.modified().ok()?.elapsed().ok()
+}
+
 fn acquire_switch_lock(lock_path: &Path) -> Result<File, EnvError> {
     use fs4::fs_std::FileExt;
     let mut file = File::options()
@@ -2489,6 +2566,7 @@ mod tests {
                 enabled: true,
                 path: dir.path().join("host.lock").to_string_lossy().into_owned(),
                 in_order: true,
+                ..sentinela_config::BuildLockConfig::default()
             },
             ..SentinelaConfig::default()
         }));
@@ -2516,6 +2594,50 @@ mod tests {
     }
 
     #[test]
+    fn a_build_starts_beside_another_only_with_a_seat_and_memory_and_after_the_last_one_grew() {
+        let _fork_free = fork_free();
+        let dir = tempfile::tempdir().unwrap();
+        let on = |seats, beside_after_seconds| {
+            RealEnv::new(SentinelaConfig {
+                build_lock: sentinela_config::BuildLockConfig {
+                    enabled: true,
+                    path: dir.path().join("host.lock").to_string_lossy().into_owned(),
+                    seats,
+                    beside_need_mib: 100,
+                    beside_after_seconds,
+                    ..sentinela_config::BuildLockConfig::default()
+                },
+                ..SentinelaConfig::default()
+            })
+        };
+        let env = on(3, 0);
+        let beside = |env: &RealEnv, mib| env.take_a_seat(Company::Beside { available: mib });
+        let refused = |got: Result<Option<File>, EnvError>| match got {
+            Err(EnvError::BuildBusy(why)) => why,
+            other => panic!("a seat it should not have: {other:?}"),
+        };
+
+        let first = beside(&env, Some(1)).unwrap().expect("alone, so memory is not asked");
+        assert!(refused(beside(&env, Some(99))).contains("100 MiB must be free"));
+        assert!(refused(beside(&env, None)).contains("100 MiB must be free"));
+        assert!(refused(beside(&on(3, 600), Some(100))).contains("600s to grow"));
+        assert!(!refused(beside(&on(1, 0), Some(100))).is_empty(), "one seat is one build");
+
+        let second = beside(&env, Some(100)).unwrap().expect("a second seat");
+        let third = beside(&env, Some(100)).unwrap().expect("a third seat");
+        assert!(!refused(beside(&env, Some(100))).is_empty(), "three seats are three builds");
+        assert_eq!(env.build_lock_holder().expect("held").matches("pid ").count(), 3);
+
+        drop((first, third));
+        assert!(refused(env.take_a_seat(Company::Alone)).starts_with("pid "));
+        assert!(env.build_guard_of_the_loop().is_err(), "the loop waits until it is alone");
+        let later = env.hold_build_lock("later", std::time::Duration::ZERO, &mut |_| {});
+        assert!(refused(later).contains("with 1 before this one"), "and nobody passes it");
+        drop(second);
+        assert!(env.build_guard_of_the_loop().unwrap().is_some());
+    }
+
+    #[test]
     fn the_loop_keeps_its_place_from_tick_to_tick_until_it_has_nothing_to_build() {
         let _fork_free = fork_free();
         let dir = tempfile::tempdir().unwrap();
@@ -2525,6 +2647,7 @@ mod tests {
                     enabled: true,
                     path: dir.path().join("host.lock").to_string_lossy().into_owned(),
                     in_order: true,
+                    ..sentinela_config::BuildLockConfig::default()
                 },
                 ..SentinelaConfig::default()
             })

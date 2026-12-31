@@ -223,6 +223,14 @@ pub struct BuildLockConfig {
     /// Those that wait take the lock in the order they came. Off: whoever asks
     /// at the moment it is free. The loop's own build stands in the same line.
     pub in_order: bool,
+    /// How many commands may hold the lock at once. The loop's own build and a
+    /// hand switch hold it alone, whatever this says.
+    pub seats: u32,
+    /// Memory that must be free before one starts beside another.
+    pub beside_need_mib: u64,
+    /// How long the one that started last is left to grow before another
+    /// starts beside it.
+    pub beside_after_seconds: u64,
 }
 
 impl Default for BuildLockConfig {
@@ -231,6 +239,9 @@ impl Default for BuildLockConfig {
             enabled: false,
             path: HOST_BUILD_LOCK_PATH.to_owned(),
             in_order: true,
+            seats: 1,
+            beside_need_mib: 12288,
+            beside_after_seconds: 300,
         }
     }
 }
@@ -1464,6 +1475,7 @@ defer_while:
         let cfg = from_yaml("build_lock:\n  enabled: true\n  path: /tmp/x.lock\n");
         assert!(cfg.build_lock.enabled);
         assert_eq!(cfg.build_lock.path, "/tmp/x.lock");
+        assert_eq!(cfg.build_lock.seats, 1, "one at a time until a node says more");
     }
 
     #[test]

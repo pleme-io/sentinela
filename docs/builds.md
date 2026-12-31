@@ -9,6 +9,15 @@ Up: [CLAUDE.md](../CLAUDE.md)
 passed over. `build_lock.in_order: false` is off: whoever asks first. The loop
 keeps its place from tick to tick and leaves it when it has nothing to build.
 
+## More than one at once
+
+`build_lock.seats` (default 1) is how many `hold` commands may run at once. Seat
+1 is the lock; seat n is `<path>.<n>`. With another one running, a `hold` starts
+only when `beside_need_mib` (12288) is free and the last one started
+`beside_after_seconds` (300) ago. The loop's own build and a hand switch hold
+the lock alone: they wait until every seat is empty, and nobody behind them in
+the line starts first.
+
 ## A build left behind is stopped at start
 
 A build leads its own process group, so a service restart does not reach it. At
