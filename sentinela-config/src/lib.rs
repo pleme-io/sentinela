@@ -449,6 +449,10 @@ pub struct SentinelaConfig {
     /// Defer an activation while declared probes say the machine is busy.
     /// No probes is off, in both tiers.
     pub defer_while: DeferWhileConfig,
+    /// Directories of the repository no machine is built from, spelled like
+    /// `docs/`. A HEAD that changes nothing else is passed over. None is off,
+    /// in both tiers.
+    pub inert_paths: Vec<String>,
     /// Which revision may be deployed: `head` (both tiers; today's
     /// behaviour) or `{green: {required: [...]}}`.
     pub revision_policy: RevisionPolicyConfig,
@@ -881,6 +885,19 @@ impl SentinelaConfig {
             .plan(&|p: &str| std::path::Path::new(p).exists())
     }
 
+    /// The usable inert paths, and why each other entry is refused.
+    #[must_use]
+    pub fn inert_paths_plan(&self) -> (Vec<sentinela_core::InertPath>, Vec<String>) {
+        let mut plan = (Vec::new(), Vec::new());
+        for entry in &self.inert_paths {
+            match sentinela_core::InertPath::parse(entry) {
+                Ok(path) => plan.0.push(path),
+                Err(why) => plan.1.push(why),
+            }
+        }
+        plan
+    }
+
     /// The revision policy, or why it is refused. A `green` policy that
     /// requires nothing would call every commit green, so it is refused
     /// (the daemon then refuses to start) rather than run vacuously.
@@ -1003,6 +1020,7 @@ impl shikumi::TieredConfig for SentinelaConfig {
                 max_timeout_multiplier: 0,
             },
             defer_while: DeferWhileConfig::default(),
+            inert_paths: Vec::new(),
             revision_policy: RevisionPolicyConfig::Head,
             deploy_source: DeploySourceConfig::Flake,
         }
@@ -1045,6 +1063,7 @@ impl shikumi::TieredConfig for SentinelaConfig {
             // next deploy; a node opts in.
             rollback: RollbackConfig::default(),
             defer_while: DeferWhileConfig::default(),
+            inert_paths: Vec::new(),
             // HEAD: today's behaviour. A node opts into `green`.
             revision_policy: RevisionPolicyConfig::Head,
             deploy_source: DeploySourceConfig::Flake,
@@ -1290,6 +1309,7 @@ mod tests {
             hand_switch: HandSwitchConfig::default(),
             rollback: RollbackConfig::default(),
             defer_while: DeferWhileConfig::default(),
+            inert_paths: Vec::new(),
             revision_policy: RevisionPolicyConfig::Head,
             deploy_source: DeploySourceConfig::Flake,
         };
@@ -1309,6 +1329,16 @@ mod rollback_tests {
 
     fn from_yaml(y: &str) -> SentinelaConfig {
         serde_yaml::from_str(y).expect("the document must load")
+    }
+
+    #[test]
+    fn inert_paths_are_off_by_default_and_a_bad_entry_leaves_its_siblings() {
+        assert!(SentinelaConfig::prescribed_default().inert_paths.is_empty());
+        assert!(SentinelaConfig::bare().inert_paths.is_empty());
+        let cfg: SentinelaConfig = serde_yaml::from_str(r#"{"inert_paths":["docs/","/"]}"#).unwrap();
+        let (paths, refused) = cfg.inert_paths_plan();
+        assert_eq!(paths, vec![sentinela_core::InertPath::parse("docs/").unwrap()]);
+        assert_eq!(refused.len(), 1);
     }
 
     #[test]

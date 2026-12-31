@@ -737,6 +737,26 @@ impl GitopsEnv for RealEnv {
         }
     }
 
+    fn changed_paths(&self, from: &Rev, to: &Rev) -> Result<Vec<String>, EnvError> {
+        let mirror = self.sync_mirror()?;
+        let out = self.run_git({ let mut c = Command::new("git");
+            c.arg("--git-dir")
+            .arg(&mirror)
+            .args(["diff-tree", "-r", "-z", "--name-only", "--no-renames"])
+            .arg(from.as_str())
+            .arg(to.as_str());
+            self.apply_git_auth(&mut c);c }, EnvError::DiffFailed)?;
+        if !out.status.success() {
+            return Err(EnvError::DiffFailed(
+                String::from_utf8_lossy(&out.stderr).trim().to_owned(),
+            ));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout)
+            .split_terminator('\0')
+            .map(str::to_owned)
+            .collect())
+    }
+
     fn build(&self, rev: &Rev) -> Result<(), EnvError> {
         let _host = self.build_guard()?;
         if let DeployTarget::StorePath(path) = self.deploy_target(rev) {
@@ -2897,6 +2917,32 @@ mod tests {
         });
         let mirror = env.sync_mirror().expect("the first clone");
         (d, env, mirror)
+    }
+
+    #[test]
+    fn changed_paths_names_both_sides_of_a_move_and_refuses_an_unknown_revision() {
+        let _fork_free = fork_free();
+        let (d, env, _mirror) = mirrored(300);
+        let remote = d.path().join("remote");
+        let commit = |said: &str| {
+            git_in(&remote, &["add", "-A"]);
+            git_in(&remote, &["commit", "-q", "--no-verify", "-m", said]);
+            Rev::parse(&git_in(&remote, &["rev-parse", "HEAD"])).unwrap()
+        };
+        std::fs::create_dir_all(remote.join("docs")).unwrap();
+        std::fs::write(remote.join("flake.nix"), "{ }").unwrap();
+        let a = commit("a machine");
+        std::fs::write(remote.join("docs/caf\u{e9} b.md"), "text").unwrap();
+        let b = commit("a page");
+        std::fs::rename(remote.join("flake.nix"), remote.join("docs/flake.nix")).unwrap();
+        let c = commit("the machine moves into docs");
+        assert_eq!(env.changed_paths(&a, &b), Ok(vec!["docs/caf\u{e9} b.md".to_owned()]));
+        assert_eq!(
+            env.changed_paths(&b, &c),
+            Ok(vec!["docs/flake.nix".to_owned(), "flake.nix".to_owned()]),
+        );
+        let gone = Rev::parse(&"0".repeat(39).as_str().chars().chain(['1']).collect::<String>()).unwrap();
+        assert!(matches!(env.changed_paths(&gone, &c), Err(EnvError::DiffFailed(_))));
     }
 
     #[test]

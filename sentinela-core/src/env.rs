@@ -89,6 +89,9 @@ pub enum EnvError {
     /// *probably*.
     #[error("ancestry check failed: {0}")]
     AncestryFailed(String),
+    /// Which paths changed between two revisions could not be answered.
+    #[error("changed paths could not be read: {0}")]
+    DiffFailed(String),
     /// Re-activating the previous system generation after a failed health
     /// probation did not complete. The machine may still be on the bad
     /// generation, so the FSM stays in probation and retries — it never
@@ -430,6 +433,13 @@ pub trait GitopsEnv {
     /// [`EnvError::AncestryFailed`] when the question could not be answered.
     fn is_ancestor(&self, ancestor: &Rev, descendant: &Rev) -> Result<bool, EnvError>;
 
+    /// Every path whose content differs between the trees of two revisions.
+    ///
+    /// # Errors
+    /// [`EnvError::DiffFailed`] when the question could not be answered; the
+    /// loop then builds HEAD as it does without inert paths.
+    fn changed_paths(&self, from: &Rev, to: &Rev) -> Result<Vec<String>, EnvError>;
+
     /// Activate (`switch`) `rev`, returning the new generation.
     ///
     /// # Errors
@@ -570,6 +580,8 @@ mod mock {
         /// not merely that it got the answer it wanted.
         pub ancestry_queries: RefCell<Vec<(Rev, Rev)>>,
         ancestry_result: RefCell<Result<bool, EnvError>>,
+        pub diff_queries: RefCell<Vec<(Rev, Rev)>>,
+        diff_result: RefCell<Result<Vec<String>, EnvError>>,
         /// The system profile's generation. `None` until a test programs it
         /// or a switch sets it — so a test that never thinks about
         /// generations cannot accidentally enter probation.
@@ -625,6 +637,8 @@ mod mock {
                 // Fail-closed by default: a test that does not program an
                 // answer must NOT accidentally exercise the relaxed path.
                 ancestry_result: RefCell::new(Ok(false)),
+                diff_queries: RefCell::new(Vec::new()),
+                diff_result: RefCell::new(Err(EnvError::DiffFailed("not programmed".to_owned()))),
                 generation: RefCell::new(None),
                 probe_results: RefCell::new(std::collections::VecDeque::new()),
                 probe_runs: RefCell::new(Vec::new()),
@@ -710,6 +724,12 @@ mod mock {
             *self.ancestry_result.borrow_mut() = r;
         }
 
+        /// Program the answer to every question about changed paths.
+        pub fn set_changed_paths(&self, r: Result<&[&str], EnvError>) {
+            *self.diff_result.borrow_mut() =
+                r.map(|paths| paths.iter().map(|p| (*p).to_owned()).collect());
+        }
+
         pub fn set_heartbeat_result(&self, r: Result<(), EnvError>) {
             *self.heartbeat_result.borrow_mut() = r;
         }
@@ -773,6 +793,11 @@ mod mock {
                 .borrow_mut()
                 .push((ancestor.clone(), descendant.clone()));
             self.ancestry_result.borrow().clone()
+        }
+
+        fn changed_paths(&self, from: &Rev, to: &Rev) -> Result<Vec<String>, EnvError> {
+            self.diff_queries.borrow_mut().push((from.clone(), to.clone()));
+            self.diff_result.borrow().clone()
         }
 
         fn switch(&self, rev: &Rev) -> Result<Generation, EnvError> {

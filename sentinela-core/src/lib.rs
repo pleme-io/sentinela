@@ -24,6 +24,7 @@ mod checks;
 mod deploy_path;
 mod env;
 mod fsm;
+mod inert;
 mod probation;
 mod quiet;
 mod receipt;
@@ -35,6 +36,7 @@ pub use checks::{
 };
 pub use deploy_path::{PathRefusal, StorePath, nixos_toplevel_of, path_for as deploy_path_for};
 pub use env::{BuildProgress, EnvError, GitopsEnv, Heartbeat, Interruption, LoopConfig, Phase, PlanOutcome, PlanVerdict, RebuildDriver};
+pub use inert::{InertPath, only_inert};
 pub use fsm::{Sentinela, State, TickOutcome};
 pub use probation::{HealthProbe, ProbeCheck, ProbeFailure, ProbeFault, Probation, RollbackPolicy};
 pub use receipt::{

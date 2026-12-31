@@ -46,6 +46,7 @@
 use crate::busy::{BusyDeferral, BusyGate, BusyOverride, first_busy};
 use crate::checks::{Cache, Cached, ChecksVerdict, GreenPolicy, RevisionPolicy, still_valid};
 use crate::env::{EnvError, GitopsEnv, Heartbeat, LoopConfig, Phase};
+use crate::inert::{InertPath, only_inert};
 use crate::probation::{ProbeFailure, ProbeFault, Probation, RollbackPolicy};
 use crate::quiet::{Admission, Quiet, QuietWindow};
 use crate::receipt::{Generation, Outcome, ReceiptChain, bound_text};
@@ -100,6 +101,12 @@ pub enum TickOutcome {
         rev: Rev,
     },
     Ahead {
+        head: Rev,
+        deployed: Rev,
+    },
+    /// HEAD differs from the deployed rev only below inert paths, so the
+    /// machine it describes is the one already running.
+    Inert {
         head: Rev,
         deployed: Rev,
     },
@@ -281,6 +288,7 @@ impl TickOutcome {
             Self::CoolingDown { .. } => "coolingDown",
             Self::Unchanged { .. } => "unchanged",
             Self::Ahead { .. } => "ahead",
+            Self::Inert { .. } => "inert",
             Self::Unresolvable => "unresolvable",
             Self::ProbeError { .. } => "probeError",
             Self::BuildFailed { .. } => "buildFailed",
@@ -328,6 +336,7 @@ impl TickOutcome {
             Self::CoolingDown { .. }
             | Self::Unchanged { .. }
             | Self::Ahead { .. }
+            | Self::Inert { .. }
             | Self::Unresolvable
             | Self::ProbeError { .. }
             | Self::BuildFailed { .. }
@@ -423,6 +432,7 @@ impl TickOutcome {
             Self::CoolingDown { .. }
             | Self::Unchanged { .. }
             | Self::Ahead { .. }
+            | Self::Inert { .. }
             | Self::Unresolvable
             | Self::ProbeError { .. }
             | Self::BuildFailed { .. }
@@ -476,6 +486,7 @@ impl TickOutcome {
             | Self::ProbationAbandoned { .. } => None,
             Self::Unchanged { rev }
             | Self::Ahead { head: rev, .. }
+            | Self::Inert { head: rev, .. }
             | Self::Quarantined { rev }
             | Self::WaitingForGreen { rev }
             | Self::ChecksRed { rev, .. }
@@ -520,6 +531,8 @@ pub struct Sentinela {
     busy: Option<BusyGate>,
     busy_since: Option<u64>,
     ahead_memo: Option<(Rev, Rev, bool)>,
+    inert: Vec<InertPath>,
+    inert_memo: Option<(Rev, Rev, bool)>,
 }
 
 impl Sentinela {
@@ -538,6 +551,8 @@ impl Sentinela {
             busy: None,
             busy_since: None,
             ahead_memo: None,
+            inert: Vec::new(),
+            inert_memo: None,
         }
     }
 
@@ -564,6 +579,14 @@ impl Sentinela {
     #[must_use]
     pub fn with_busy_gate(mut self, gate: Option<BusyGate>) -> Self {
         self.busy = gate;
+        self
+    }
+
+    /// Name the directories no machine is built from (none, the default,
+    /// builds every HEAD).
+    #[must_use]
+    pub fn with_inert_paths(mut self, inert: Vec<InertPath>) -> Self {
+        self.inert = inert;
         self
     }
 
@@ -602,6 +625,7 @@ impl Sentinela {
             outcome,
             TickOutcome::Unchanged { .. }
                 | TickOutcome::Ahead { .. }
+                | TickOutcome::Inert { .. }
                 | TickOutcome::Deployed { .. }
                 | TickOutcome::DeployedBehind { .. }
         ) {
@@ -780,6 +804,10 @@ impl Sentinela {
         }
 
         if let Some(out) = self.hold_if_ahead(&mut chain, env, &head) {
+            return out;
+        }
+
+        if let Some(out) = self.pass_over_if_inert(&chain, env, &head) {
             return out;
         }
 
@@ -1746,6 +1774,54 @@ impl Sentinela {
         }
     }
 
+    /// Pass over a HEAD that changes no machine. A failure streak is not
+    /// passed over: only a finished build and activation can end it. Any
+    /// doubt about what changed builds HEAD.
+    fn pass_over_if_inert<E: GitopsEnv>(
+        &mut self,
+        chain: &ReceiptChain,
+        env: &E,
+        head: &Rev,
+    ) -> Option<TickOutcome> {
+        if self.inert.is_empty() || chain.consecutive_failures() > 0 {
+            return None;
+        }
+        let deployed = chain.last_activated_rev()?.clone();
+        let inert = match &self.inert_memo {
+            Some((h, d, answer)) if h == head && *d == deployed => *answer,
+            _ => match env.changed_paths(&deployed, head) {
+                Ok(changed) => {
+                    let answer = only_inert(&changed, &self.inert);
+                    self.inert_memo = Some((head.clone(), deployed.clone(), answer));
+                    if answer {
+                        tracing::info!(
+                            head = head.short(),
+                            deployed = deployed.short(),
+                            paths = changed.len(),
+                            "HEAD changes only inert paths; the running system stays"
+                        );
+                    }
+                    answer
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, head = head.short(), "building HEAD as usual");
+                    false
+                }
+            },
+        };
+        if !inert {
+            return None;
+        }
+        self.busy_since = None;
+        if matches!(self.state, State::AwaitingIdle(_)) {
+            self.state = State::Idle;
+        }
+        Some(TickOutcome::Inert {
+            head: head.clone(),
+            deployed,
+        })
+    }
+
     fn hold_if_ahead<E: GitopsEnv>(
         &mut self,
         chain: &mut ReceiptChain,
@@ -2537,6 +2613,70 @@ mod tests {
                 (rev(1), Outcome::failed("checks failed on the older tree")),
             ],
         );
+    }
+
+    fn passing_over_docs() -> Sentinela {
+        Sentinela::new(cfg()).with_inert_paths(vec![InertPath::parse("docs/").unwrap()])
+    }
+
+    fn deployed_then_head(heads: usize) -> MockEnv {
+        let env = MockEnv::with_probes(vec![Ok(Some(rev(2))); heads]);
+        seed_chain(&env, vec![(rev(1), Outcome::Activated { generation: Generation(7) })]);
+        env
+    }
+
+    #[test]
+    fn a_head_that_changes_only_inert_paths_is_not_built() {
+        let env = deployed_then_head(2);
+        env.set_changed_paths(Ok(&["docs/a.md", "docs/b/c.md"]));
+        let mut s = passing_over_docs();
+        let len = env.chain().len();
+        for _ in 0..2 {
+            assert_eq!(s.tick(&env), TickOutcome::Inert { head: rev(2), deployed: rev(1) });
+        }
+        assert!(env.builds.borrow().is_empty() && env.switches.borrow().is_empty());
+        assert_eq!(*env.diff_queries.borrow(), vec![(rev(1), rev(2))], "a pair is asked once");
+        assert_eq!(env.chain().len(), len, "the receipt chain keeps the shape an older binary reads");
+        let beat = env.heartbeats.borrow().last().cloned().unwrap();
+        assert_eq!((beat.outcome.as_str(), beat.phase), ("inert", Phase::Resolved));
+        assert_eq!(beat.head_rev, Some(rev(2)));
+    }
+
+    #[test]
+    fn a_head_that_changes_anything_else_or_cannot_be_compared_is_built() {
+        for answer in [
+            Ok(&["docs/a.md", "flake.lock"][..]),
+            Ok(&[][..]),
+            Err(EnvError::DiffFailed("unknown revision".to_owned())),
+        ] {
+            let env = deployed_then_head(2);
+            env.set_changed_paths(answer);
+            assert_eq!(passing_over_docs().tick(&env).kind(), "deployed");
+            assert_eq!(*env.builds.borrow(), vec![rev(2)]);
+        }
+    }
+
+    #[test]
+    fn with_no_inert_path_every_head_is_built_and_nothing_is_asked() {
+        let env = deployed_then_head(2);
+        env.set_changed_paths(Ok(&["docs/a.md"]));
+        assert_eq!(Sentinela::new(cfg()).tick(&env).kind(), "deployed");
+        assert!(env.diff_queries.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_failure_streak_is_not_passed_over() {
+        let env = MockEnv::with_probes(vec![Ok(Some(rev(2))); 2]);
+        seed_chain(
+            &env,
+            vec![
+                (rev(1), Outcome::Activated { generation: Generation(7) }),
+                (rev(3), Outcome::failed("red")),
+            ],
+        );
+        env.set_changed_paths(Ok(&["docs/a.md"]));
+        assert_eq!(passing_over_docs().tick(&env).kind(), "deployed");
+        assert_eq!(env.chain().consecutive_failures(), 0);
     }
 
     #[test]

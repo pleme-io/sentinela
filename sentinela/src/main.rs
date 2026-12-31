@@ -368,6 +368,7 @@ fn run(cfg: SentinelaConfig, config_path: &std::path::Path) -> std::process::Exi
     if let sentinela_core::RevisionPolicy::Green(g) = &revision_policy {
         tracing::info!(required = ?g.required, "revision policy: green (deploy only revisions whose required checks passed)");
     }
+    let inert = inert_paths(&cfg);
     let env = std::sync::Arc::new(RealEnv::new(cfg));
 
     // ── ★ THE RECONCILER BECOMES ASKABLE ───────────────────────────────
@@ -386,6 +387,7 @@ fn run(cfg: SentinelaConfig, config_path: &std::path::Path) -> std::process::Exi
     let mut sentinela = Sentinela::new(loop_cfg)
         .with_rollback(rollback.policy)
         .with_busy_gate(defer_while.gate)
+        .with_inert_paths(inert)
         .with_revision_policy(revision_policy);
     let mut checks_report = ChecksReport::default();
     tracing::info!(
@@ -635,6 +637,11 @@ fn log_outcome(outcome: &TickOutcome) {
             head = head.short(),
             deployed = deployed.short(),
             "ahead of the branch; holding"
+        ),
+        TickOutcome::Inert { head, deployed } => tracing::debug!(
+            head = head.short(),
+            deployed = deployed.short(),
+            "HEAD changes only inert paths"
         ),
         TickOutcome::Deferred { built, newer } => {
             tracing::info!(
@@ -997,6 +1004,15 @@ fn verify(cfg: &SentinelaConfig) -> std::process::ExitCode {
     }
 }
 
+/// The usable inert paths; a refused entry is named and its siblings stay.
+fn inert_paths(cfg: &SentinelaConfig) -> Vec<sentinela_core::InertPath> {
+    let (paths, refused) = cfg.inert_paths_plan();
+    for why in refused {
+        tracing::warn!(%why, "inert path refused");
+    }
+    paths
+}
+
 /// One cycle, print the outcome, exit 0 (the tick itself is fail-closed).
 fn tick_once(cfg: &SentinelaConfig) -> std::process::ExitCode {
     let env = RealEnv::new(cfg.clone());
@@ -1006,7 +1022,8 @@ fn tick_once(cfg: &SentinelaConfig) -> std::process::ExitCode {
     log_defer_while_plan(&defer_while);
     let mut sentinela = Sentinela::new(cfg.loop_config())
         .with_rollback(rollback.policy)
-        .with_busy_gate(defer_while.gate);
+        .with_busy_gate(defer_while.gate)
+        .with_inert_paths(inert_paths(cfg));
     let outcome = sentinela.tick(&env);
     log_outcome(&outcome);
     if matches!(sentinela.state(), State::CoolingDown { .. }) {
@@ -1667,10 +1684,13 @@ impl std::fmt::Display for StatusView<'_> {
         let deployed = v.get("last_activated_rev").and_then(serde_json::Value::as_str);
         let head = v.get("head_rev").and_then(serde_json::Value::as_str);
         writeln!(f, "    {:<11} {}", "deployed", deployed.map_or("— never activated".to_owned(), |r| short(r).to_owned()))?;
-        let ahead = v.get("last_tick_outcome").and_then(serde_json::Value::as_str) == Some("ahead");
+        let outcome = v.get("last_tick_outcome").and_then(serde_json::Value::as_str);
+        let ahead = outcome == Some("ahead");
+        let inert = outcome == Some("inert");
         match (deployed, head) {
             (Some(d), Some(h)) if d == h => writeln!(f, "    {:<11} {}  {}", "head", short(h), paint("(in sync)", "32"))?,
             (Some(_), Some(h)) if ahead => writeln!(f, "    {:<11} {}  {}", "head", short(h), paint("→ AHEAD: this node runs past its branch; holding", "36;1"))?,
+            (Some(_), Some(h)) if inert => writeln!(f, "    {:<11} {}  {}", "head", short(h), paint("(in sync: it changes no machine)", "32"))?,
             (_, Some(h)) => writeln!(f, "    {:<11} {}  {}", "head", short(h), paint("← BEHIND", "33;1"))?,
             (_, None) => writeln!(f, "    {:<11} {}", "head", paint("— the last tick resolved no branch head", "33"))?,
         }
