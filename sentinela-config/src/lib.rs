@@ -888,10 +888,15 @@ impl SentinelaConfig {
             .plan(&|p: &str| std::path::Path::new(p).exists())
     }
 
-    /// The usable inert paths, and why each other entry is refused.
+    /// The usable inert paths, and why each other entry is refused. An armed
+    /// source has none: whoever armed a system already chose it, and waits to
+    /// see it run.
     #[must_use]
     pub fn inert_paths_plan(&self) -> (Vec<sentinela_core::InertPath>, Vec<String>) {
         let mut plan = (Vec::new(), Vec::new());
+        if matches!(self.deploy_source, DeploySourceConfig::Armed { .. }) {
+            return plan;
+        }
         for entry in &self.inert_paths {
             match sentinela_core::InertPath::parse(entry) {
                 Ok(path) => plan.0.push(path),
@@ -1343,6 +1348,17 @@ mod rollback_tests {
         let (paths, refused) = cfg.inert_paths_plan();
         assert_eq!(paths, vec![sentinela_core::InertPath::parse("docs/").unwrap()]);
         assert_eq!(refused.len(), 1);
+    }
+
+    #[test]
+    fn an_armed_source_names_its_file_and_passes_no_revision_over() {
+        let cfg: SentinelaConfig = serde_yaml::from_str(
+            r#"{"deploy_source":{"kind":"armed","file":"/run/x/armed"},"inert_paths":["docs/","/"]}"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.deploy_source, DeploySourceConfig::Armed { file: "/run/x/armed".to_owned() });
+        assert_eq!(cfg.inert_paths_plan(), (Vec::new(), Vec::new()));
+        assert!(serde_yaml::from_str::<SentinelaConfig>(r#"{"deploy_source":{"kind":"armed"}}"#).is_err());
     }
 
     #[test]

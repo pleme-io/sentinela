@@ -22,7 +22,8 @@ the revision it was built from on the second. That agent decides what and
 when, and takes the file away when the answer is no longer yes; sentinela
 keeps the lock, the switch, probation and the rollback. No file means nothing
 is asked for: the last activated revision counts as the head. An unreadable
-file is a probe error. The node evaluates nothing.
+file is a probe error. The node evaluates nothing. `inert_paths` does
+not apply: the agent that armed a system waits to see it run.
 
 Probation and rollback are the same for all three: they work on generations. A
 revision that was rolled back stays refused by its revision.

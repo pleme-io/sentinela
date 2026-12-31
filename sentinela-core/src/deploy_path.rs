@@ -196,6 +196,40 @@ mod tests {
     }
 
     #[test]
+    fn an_armed_file_names_a_system_and_its_revision() {
+        let a = rev('a');
+        let got = armed_of(&format!("{RIO}\n{}\n", a.as_str())).unwrap();
+        assert_eq!((got.path.as_str(), &got.rev), (RIO, &a));
+        assert_eq!(armed_for(got, &a).unwrap().as_str(), RIO);
+    }
+
+    #[test]
+    fn an_armed_file_with_a_hole_in_it_is_refused_by_the_hole() {
+        let a = rev('a');
+        assert_eq!(armed_of(""), Err(PathRefusal::NothingArmed));
+        assert_eq!(armed_of(" \n\n"), Err(PathRefusal::NothingArmed));
+        assert!(matches!(armed_of(RIO), Err(PathRefusal::Unreadable(_))));
+        assert!(matches!(armed_of(&format!("{RIO}\nabc")), Err(PathRefusal::Unreadable(_))));
+        assert_eq!(
+            armed_of(&format!("/tmp/x\n{}", a.as_str())),
+            Err(PathRefusal::NotAStorePath("/tmp/x".to_owned()))
+        );
+    }
+
+    #[test]
+    fn a_system_armed_for_another_revision_is_refused() {
+        let (wanted, other) = (rev('a'), rev('b'));
+        let armed = armed_of(&format!("{RIO}\n{}", other.as_str())).unwrap();
+        assert_eq!(
+            armed_for(armed, &wanted),
+            Err(PathRefusal::RevMismatch {
+                wanted: wanted.as_str().to_owned(),
+                found: other.as_str().to_owned(),
+            })
+        );
+    }
+
+    #[test]
     fn a_nixos_toplevel_must_name_this_node() {
         let rio = StorePath::parse(RIO).unwrap();
         assert_eq!(nixos_toplevel_of(&rio, "rio"), Ok(()));

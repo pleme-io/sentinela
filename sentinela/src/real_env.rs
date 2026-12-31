@@ -3377,6 +3377,42 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_armed_source_waits_and_never_falls_back_to_the_flake() {
+        let path = StorePath::parse(
+            "/nix/store/qrlp7654nqjjfirjc7rvhjh2idlnwlly-nixos-system-rio-25.11.20260630.b6018f8",
+        )
+        .unwrap();
+        let source = DeploySourceConfig::Armed { file: "/run/x/armed".to_owned() };
+        assert_eq!(
+            deploy_target(&source, |s| {
+                assert_eq!(s, PathSource::Armed("/run/x/armed"));
+                Ok(path.clone())
+            }),
+            DeployTarget::StorePath(path.clone())
+        );
+        for why in [
+            PathRefusal::NothingArmed,
+            PathRefusal::RevMismatch { wanted: "a".repeat(40), found: "b".repeat(40) },
+            PathRefusal::Unreadable("x".to_owned()),
+        ] {
+            assert_eq!(deploy_target(&source, |_| Err(why.clone())), DeployTarget::Held(why));
+        }
+    }
+
+    #[test]
+    fn a_file_that_is_not_there_means_nothing_is_armed() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("armed");
+        assert_eq!(read_armed(&file), Err(PathRefusal::NothingArmed));
+        std::fs::write(&file, "").unwrap();
+        assert_eq!(read_armed(&file), Err(PathRefusal::NothingArmed));
+        assert!(matches!(read_armed(dir.path()), Err(PathRefusal::Unreadable(_))));
+        let top = "/nix/store/qrlp7654nqjjfirjc7rvhjh2idlnwlly-nixos-system-rio-25.11";
+        std::fs::write(&file, [top, "\n", &"a".repeat(40), "\n"].concat()).unwrap();
+        assert_eq!(read_armed(&file).unwrap().path.as_str(), top);
+    }
+
     /// A NixOS rollback's activation skips the pre-switch checks.
     ///
     /// Measured on plo, 2026-09-30: `system.preSwitchChecks` carries an
