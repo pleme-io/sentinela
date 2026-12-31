@@ -11,6 +11,7 @@
 #![forbid(unsafe_code)]
 
 mod introspect;
+mod left_build;
 mod real_env;
 
 use clap::{Parser, Subcommand};
@@ -417,6 +418,9 @@ fn run(cfg: SentinelaConfig, config_path: &std::path::Path) -> std::process::Exi
         tracing::info!(required = ?g.required, "revision policy: green (deploy only revisions whose required checks passed)");
     }
     let inert = inert_paths(&cfg);
+    if cfg.stop_left_builds {
+        left_build::stop_left_builds(cfg.rebuild_binary(), &cfg.flake_url);
+    }
     let env = std::sync::Arc::new(RealEnv::new(cfg));
 
     // ── ★ THE RECONCILER BECOMES ASKABLE ───────────────────────────────

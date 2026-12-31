@@ -86,6 +86,12 @@ A new HEAD waits in `settling` for `head_quiet_seconds` (default 600, `0` =
 off); a newer HEAD restarts the wait. `head_quiet_max_seconds` (default 3600)
 bounds it; a deferral releases it once. [Detail](docs/quiet-window.md).
 
+## A build left behind is stopped at start
+
+A build leads its own process group, so a service restart does not reach it. At
+start, `run` stops a `build` of its own `flake_url` whose parent is gone
+(`sentinela/src/left_build.rs`), never a switch. `stop_left_builds: false` is off.
+
 ## A new config is loaded by exiting between ticks
 
 `run` exits 0 between ticks when its config path's resolved target moved; the

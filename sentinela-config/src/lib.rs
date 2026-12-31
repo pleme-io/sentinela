@@ -457,6 +457,10 @@ pub struct SentinelaConfig {
     /// behaviour) or `{green: {required: [...]}}`.
     pub revision_policy: RevisionPolicyConfig,
     pub deploy_source: DeploySourceConfig,
+    /// At start, stop a `build` that an earlier process of this daemon left
+    /// running. It leads its own process group, so a restart does not reach
+    /// it, and it competes with the build this process starts. Never a switch.
+    pub stop_left_builds: bool,
 }
 
 pub const DEFAULT_MANIFEST_REF: &str = "refs/notes/promoted-paths";
@@ -1031,6 +1035,7 @@ impl shikumi::TieredConfig for SentinelaConfig {
             inert_paths: Vec::new(),
             revision_policy: RevisionPolicyConfig::Head,
             deploy_source: DeploySourceConfig::Flake,
+            stop_left_builds: false,
         }
     }
 
@@ -1075,6 +1080,7 @@ impl shikumi::TieredConfig for SentinelaConfig {
             // HEAD: today's behaviour. A node opts into `green`.
             revision_policy: RevisionPolicyConfig::Head,
             deploy_source: DeploySourceConfig::Flake,
+            stop_left_builds: true,
         }
     }
 }
@@ -1320,6 +1326,7 @@ mod tests {
             inert_paths: Vec::new(),
             revision_policy: RevisionPolicyConfig::Head,
             deploy_source: DeploySourceConfig::Flake,
+            stop_left_builds: true,
         };
         let yaml = serde_yaml::to_string(&cfg).unwrap();
         let back: SentinelaConfig = serde_yaml::from_str(&yaml).unwrap();
@@ -1337,6 +1344,15 @@ mod rollback_tests {
 
     fn from_yaml(y: &str) -> SentinelaConfig {
         serde_yaml::from_str(y).expect("the document must load")
+    }
+
+    #[test]
+    fn a_left_build_is_stopped_by_default_and_a_node_can_say_no() {
+        use shikumi::TieredConfig;
+        assert!(SentinelaConfig::prescribed_default().stop_left_builds);
+        assert!(!SentinelaConfig::bare().stop_left_builds);
+        let cfg: SentinelaConfig = serde_yaml::from_str("stop_left_builds: false\n").unwrap();
+        assert!(!cfg.stop_left_builds);
     }
 
     #[test]
