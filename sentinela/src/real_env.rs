@@ -654,6 +654,29 @@ impl RealEnv {
         run.run(cmd).map_err(|e| exec_err("git", &e, err))
     }
 
+    /// See `evaluate_apart_seconds`. Nothing it does is a verdict.
+    fn evaluate_apart(&self, flake_ref: &str) {
+        let bound = std::time::Duration::from_secs(self.cfg.evaluate_apart_seconds);
+        let argv = evaluation_argv(self.cfg.rebuild_tool, flake_ref, &self.cfg.extra_rebuild_args);
+        let Some(argv) = argv.filter(|_| !bound.is_zero()) else {
+            return;
+        };
+        let mut cmd = Command::new("nix");
+        cmd.args(argv);
+        self.anchor_activation(&mut cmd);
+        let start = std::time::Instant::now();
+        let ran = BoundedRun::new(&self.rebuild_capture_path("evaluate"))
+            .timeout(bound)
+            .on_timeout(OnTimeout::KillGroup)
+            .run(cmd);
+        let seconds = start.elapsed().as_secs();
+        match ran {
+            Ok(out) if out.status.success() => tracing::info!(seconds, "evaluated apart from the build"),
+            Ok(out) => tracing::warn!(seconds, status = %out.status, "evaluation apart failed; the build evaluates"),
+            Err(error) => tracing::warn!(seconds, %error, "evaluation apart failed; the build evaluates"),
+        }
+    }
+
     fn rebuild_capture_path(&self, verb: &str) -> PathBuf {
         Path::new(&self.cfg.state_dir).join(format!("rebuild-{verb}.out"))
     }
@@ -1936,6 +1959,34 @@ fn rebuild_argv(
     argv
 }
 
+/// The nix command that evaluates what `tool` would build from `flake_ref`
+/// (`<url>#<host>`) and builds nothing. `None` for a tool that runs no nix.
+fn evaluation_argv(
+    tool: sentinela_config::RebuildTool,
+    flake_ref: &str,
+    extra: &[String],
+) -> Option<Vec<String>> {
+    use sentinela_config::RebuildTool;
+    let (url, host) = flake_ref.split_once('#')?;
+    let attr = match tool {
+        RebuildTool::DarwinRebuild => ["darwinConfigurations.", host, ".system"].concat(),
+        RebuildTool::NixosRebuild => {
+            ["nixosConfigurations.", host, ".config.system.build.toplevel"].concat()
+        }
+        RebuildTool::Sui => return None,
+    };
+    let mut argv: Vec<String> =
+        ["--extra-experimental-features", "nix-command flakes", "path-info", "--derivation"]
+            .map(str::to_owned)
+            .into();
+    // The other extra arguments belong to the rebuild tool.
+    for option in extra.windows(3).filter(|words| words[0] == "--option") {
+        argv.extend(option.iter().cloned());
+    }
+    argv.push([url, "#", &attr].concat());
+    Some(argv)
+}
+
 /// Acquire the machine-wide rebuild lock, fail-fast.
 ///
 /// Returns the locked file — holding it serializes [`GitopsEnv::switch`]
@@ -3003,6 +3054,43 @@ mod tests {
         );
     }
 
+    #[test]
+    fn the_evaluation_apart_asks_for_what_the_tool_builds_with_its_nix_options_only() {
+        use sentinela_config::RebuildTool;
+        let extra = ["-L", "--option", "min-free", "5", "--fast"].map(str::to_owned);
+        let features = "--extra-experimental-features";
+        assert_eq!(
+            evaluation_argv(RebuildTool::DarwinRebuild, "github:o/r/abc#h", &extra).unwrap(),
+            [
+                features,
+                "nix-command flakes",
+                "path-info",
+                "--derivation",
+                "--option",
+                "min-free",
+                "5",
+                "github:o/r/abc#darwinConfigurations.h.system"
+            ]
+        );
+        assert_eq!(
+            evaluation_argv(RebuildTool::NixosRebuild, "r#h", &[]).unwrap().last().unwrap(),
+            "r#nixosConfigurations.h.config.system.build.toplevel"
+        );
+        assert_eq!(evaluation_argv(RebuildTool::Sui, "r#h", &[]), None);
+    }
+
+    #[test]
+    fn an_evaluation_apart_is_off_at_zero() {
+        let d = tempfile::tempdir().unwrap();
+        let env = RealEnv::new(SentinelaConfig {
+            state_dir: d.path().to_string_lossy().into_owned(),
+            evaluate_apart_seconds: 0,
+            ..SentinelaConfig::default()
+        });
+        env.evaluate_apart("r#h");
+        assert!(!env.rebuild_capture_path("evaluate").exists());
+    }
+
     // ── the rebuild site's structural/transient split ───────────────────
 
     // NOTE: the companion test proving tsunagu really surfaces a failed spawn
@@ -3896,6 +3984,7 @@ pub struct ShellDriver<'a> {
 
 impl RebuildDriver for ShellDriver<'_> {
     fn build(&self, flake_ref: &str) -> Result<(), EnvError> {
+        self.env.evaluate_apart(flake_ref);
         let out = self.env.run_rebuild_ref("build", flake_ref)?;
         if out.status.success() {
             Ok(())

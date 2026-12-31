@@ -18,6 +18,13 @@ only when `beside_need_mib` (12288) is free and the last one started
 the lock alone: they wait until every seat is empty, and nobody behind them in
 the line starts first.
 
+## The evaluation runs apart from the build
+
+nix holds a whole evaluation in memory until its build ends: 17 GB for 2.5 hours
+on ryn, 2026-12-31. So `nix path-info --derivation` evaluates first and exits,
+and the build reads nix's evaluation cache (22 MB). If it fails, the build
+evaluates and reports. `evaluate_apart_seconds` bounds it; `0` is off.
+
 ## A build left behind is stopped at start
 
 A build leads its own process group, so a service restart does not reach it. At
