@@ -6,8 +6,8 @@ Up: [CLAUDE.md](../CLAUDE.md)
 
 `hold` and `hand-switch` wait in one line beside the lock (`<path>.line`,
 `sentinela/src/turns.rs`): a place is a locked file, so one whose waiter died is
-passed over. `build_lock.in_order: false` is off: whoever asks first. The loop's
-own tick never waits, so it stands in no line.
+passed over. `build_lock.in_order: false` is off: whoever asks first. The loop
+keeps its place from tick to tick and leaves it when it has nothing to build.
 
 ## A build left behind is stopped at start
 
