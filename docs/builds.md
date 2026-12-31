@@ -18,6 +18,12 @@ only when `beside_need_mib` (12288) is free and the last one started
 the lock alone: they wait until every seat is empty, and nobody behind them in
 the line starts first.
 
+`hold --need-mib N` says the most memory the command takes; without it
+`beside_need_mib` counts. The promises of all that run stay within
+`build_lock.budget_mib` (0 counts nothing). Free memory at the start is not
+enough: on rio, 2026-12-31, four started with 12 GiB free each time, one test
+then grew to 9 GB, and earlyoom stopped five compilers.
+
 ## The evaluation runs apart from the build
 
 nix holds a whole evaluation in memory until its build ends: 17 GB for 2.5 hours

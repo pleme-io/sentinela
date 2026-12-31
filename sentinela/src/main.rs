@@ -86,6 +86,10 @@ enum Cmd {
         /// How long to wait for the lock before giving up without running.
         #[arg(long, default_value_t = 14_400)]
         wait_seconds: u64,
+        /// The most memory the command takes, in MiB. Without it the host's
+        /// own `beside_need_mib` counts.
+        #[arg(long)]
+        need_mib: Option<u64>,
         /// The command and its arguments, after `--`.
         #[arg(last = true, required = true)]
         command: Vec<String>,
@@ -117,7 +121,9 @@ fn main() -> std::process::ExitCode {
         Cmd::TickOnce => tick_once(&cfg),
         Cmd::RollbackTo { generation } => rollback_to(&cfg, generation),
         Cmd::HandSwitch { rev } => hand_switch(&cfg, &rev),
-        Cmd::Hold { name, wait_seconds, command } => hold(cfg, &name, wait_seconds, &command),
+        Cmd::Hold { name, wait_seconds, need_mib, command } => {
+            hold(cfg, &name, wait_seconds, need_mib, &command)
+        }
     }
 }
 
@@ -125,6 +131,7 @@ fn hold(
     cfg: SentinelaConfig,
     name: &str,
     wait_seconds: u64,
+    need_mib: Option<u64>,
     command: &[String],
 ) -> std::process::ExitCode {
     let Some((program, args)) = command.split_first() else {
@@ -132,6 +139,7 @@ fn hold(
     };
     let _slot = match RealEnv::new(cfg).hold_build_lock(
         name,
+        need_mib,
         std::time::Duration::from_secs(wait_seconds),
         &mut |said| tracing::info!("{said}"),
     ) {

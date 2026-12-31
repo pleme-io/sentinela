@@ -1366,18 +1366,20 @@ impl RealEnv {
     pub fn hold_build_lock(
         &self,
         name: &str,
+        need_mib: Option<u64>,
         wait: std::time::Duration,
         announce: &mut dyn FnMut(&str),
     ) -> Result<Option<File>, EnvError> {
+        let need = need_mib.unwrap_or(self.cfg.build_lock.beside_need_mib);
         let mut slot = self.guard_waiting(
             wait,
             std::time::Duration::from_secs(1),
             "--wait-seconds",
             announce,
-            &|| Company::Beside { available: available_mib() },
+            &|| Company::Beside { need, available: available_mib() },
         )?;
         if let Some(file) = &mut slot {
-            stamp_holder(file, name);
+            stamp_holder(file, &[name, NEEDS, &need.to_string(), " MiB"].concat());
         }
         Ok(slot)
     }
@@ -1412,14 +1414,22 @@ impl RealEnv {
         if !held.is_empty() {
             let holders = held.iter().map(|(_, who)| who.as_str()).collect::<Vec<_>>().join("; ");
             let busy = |why: &str| Err(EnvError::BuildBusy([&holders, why].concat()));
-            let Company::Beside { available } = company else {
+            let Company::Beside { need, available } = company else {
                 return busy("");
             };
             if held.len() == seats.len() {
                 return busy("");
             }
-            if lock.beside_need_mib > 0 && available.is_none_or(|free| free < lock.beside_need_mib) {
-                return busy(&format!("; {} MiB must be free to start beside it", lock.beside_need_mib));
+            if need > 0 && available.is_none_or(|free| free < need) {
+                return busy(&format!("; {need} MiB must be free to start beside it"));
+            }
+            let promised: u64 =
+                held.iter().map(|(_, who)| needs(who).unwrap_or(lock.beside_need_mib)).sum();
+            if lock.budget_mib > 0 && promised.saturating_add(need) > lock.budget_mib {
+                return busy(&format!(
+                    "; {promised} of {} MiB are promised and this one needs {need}",
+                    lock.budget_mib
+                ));
             }
             let settle = std::time::Duration::from_secs(lock.beside_after_seconds);
             let grown = held.iter().all(|(seat, _)| {
@@ -2104,7 +2114,15 @@ fn exec_err(tool: &str, e: &std::io::Error, fallback: impl FnOnce(String) -> Env
 #[derive(Debug, Clone, Copy)]
 enum Company {
     Alone,
-    Beside { available: Option<u64> },
+    Beside { need: u64, available: Option<u64> },
+}
+
+const NEEDS: &str = " · needs ";
+
+/// What a holder said it needs, out of the name it wrote.
+fn needs(holder: &str) -> Option<u64> {
+    let (_, said) = holder.rsplit_once(NEEDS)?;
+    said.split(' ').next()?.parse().ok()
 }
 
 fn held_by(seat: &Path) -> Option<String> {
@@ -2594,18 +2612,18 @@ mod tests {
         let zero = std::time::Duration::ZERO;
         let env = on(true);
         assert_eq!(env.build_lock_holder(), None);
-        let slot = env.hold_build_lock("engenho gate", zero, &mut |_| {}).unwrap();
+        let slot = env.hold_build_lock("engenho gate", None, zero, &mut |_| {}).unwrap();
         assert!(slot.is_some());
         let who = env.build_lock_holder().expect("held");
-        assert!(who.starts_with("pid ") && who.contains("· engenho gate · since "), "{who}");
+        assert!(who.starts_with("pid ") && who.contains("· engenho gate · needs 12288 MiB · since "), "{who}");
         assert!(matches!(env.build_guard(), Err(EnvError::BuildBusy(h)) if h == who));
         assert!(matches!(
-            env.hold_build_lock("a landing", zero, &mut |_| {}),
+            env.hold_build_lock("a landing", None, zero, &mut |_| {}),
             Err(EnvError::BuildBusy(why)) if why.contains("--wait-seconds")
         ));
         drop(slot);
         assert_eq!(env.build_lock_holder(), None, "a free lock names nobody");
-        assert!(on(false).hold_build_lock("x", zero, &mut |_| {}).unwrap().is_none());
+        assert!(on(false).hold_build_lock("x", None, zero, &mut |_| {}).unwrap().is_none());
     }
 
     #[test]
@@ -2622,7 +2640,7 @@ mod tests {
             ..SentinelaConfig::default()
         }));
         let ms = std::time::Duration::from_millis;
-        let held = env.hold_build_lock("the first", ms(0), &mut |_| {}).unwrap();
+        let held = env.hold_build_lock("the first", None, ms(0), &mut |_| {}).unwrap();
         let took = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let waiters: Vec<_> = (0..6_u64)
             .map(|n| {
@@ -2662,7 +2680,7 @@ mod tests {
             })
         };
         let env = on(3, 0);
-        let beside = |env: &RealEnv, mib| env.take_a_seat(Company::Beside { available: mib });
+        let beside = |env: &RealEnv, mib| env.take_a_seat(Company::Beside { need: 100, available: mib });
         let refused = |got: Result<Option<File>, EnvError>| match got {
             Err(EnvError::BuildBusy(why)) => why,
             other => panic!("a seat it should not have: {other:?}"),
@@ -2682,10 +2700,48 @@ mod tests {
         drop((first, third));
         assert!(refused(env.take_a_seat(Company::Alone)).starts_with("pid "));
         assert!(env.build_guard_of_the_loop().is_err(), "the loop waits until it is alone");
-        let later = env.hold_build_lock("later", std::time::Duration::ZERO, &mut |_| {});
+        let later = env.hold_build_lock("later", None, std::time::Duration::ZERO, &mut |_| {});
         assert!(refused(later).contains("with 1 before this one"), "and nobody passes it");
         drop(second);
         assert!(env.build_guard_of_the_loop().unwrap().is_some());
+    }
+
+    #[test]
+    fn what_a_holder_said_it_needs_is_counted_and_not_what_it_has_taken() {
+        let _fork_free = fork_free();
+        let dir = tempfile::tempdir().unwrap();
+        let on = |budget_mib| {
+            RealEnv::new(SentinelaConfig {
+                build_lock: sentinela_config::BuildLockConfig {
+                    enabled: true,
+                    path: dir.path().join("host.lock").to_string_lossy().into_owned(),
+                    seats: 4,
+                    beside_need_mib: 100,
+                    budget_mib,
+                    beside_after_seconds: 0,
+                    ..sentinela_config::BuildLockConfig::default()
+                },
+                ..SentinelaConfig::default()
+            })
+        };
+        let env = on(1000);
+        let zero = std::time::Duration::ZERO;
+        let first = env.hold_build_lock("a · needs 1 MiB", Some(700), zero, &mut |_| {}).unwrap();
+        assert!(env.build_lock_holder().unwrap().contains(" · needs 700 MiB · since "));
+        let ask = |env: &RealEnv, need| {
+            env.take_a_seat(Company::Beside { need, available: Some(u64::MAX) })
+        };
+        let refused = ask(&env, 301).unwrap_err();
+        assert!(
+            matches!(&refused, EnvError::BuildBusy(why) if why.contains("700 of 1000 MiB are promised")),
+            "{refused}"
+        );
+        assert!(ask(&on(0), 301).is_ok(), "no budget counts nothing");
+        let second = ask(&env, 200).unwrap().expect("700 and 200 fit");
+        assert!(ask(&env, 201).is_err(), "one that did not say counts as 100");
+        assert!(ask(&env, 200).is_ok());
+        drop((first, second));
+        assert!(ask(&env, 5000).unwrap().is_some(), "alone, one may need more than the budget");
     }
 
     #[test]
@@ -2707,7 +2763,7 @@ mod tests {
         let (first, the_loop, later) = (on(), on(), on());
         let ask = |wait| later.build_guard_waiting(ms(wait), ms(1), "test", &mut |_| {});
 
-        let held = first.hold_build_lock("the first", ms(0), &mut |_| {}).unwrap();
+        let held = first.hold_build_lock("the first", None, ms(0), &mut |_| {}).unwrap();
         assert!(the_loop.build_guard_of_the_loop().is_err());
         drop(held);
         assert!(ask(100).is_err(), "free, and yet the loop is before it");
@@ -2716,7 +2772,7 @@ mod tests {
         drop(own);
         drop(ask(0).unwrap().expect("nobody is before it"));
 
-        let held = first.hold_build_lock("the first", ms(0), &mut |_| {}).unwrap();
+        let held = first.hold_build_lock("the first", None, ms(0), &mut |_| {}).unwrap();
         assert!(the_loop.build_guard_of_the_loop().is_err());
         drop(held);
         the_loop.leave_the_line();

@@ -226,8 +226,12 @@ pub struct BuildLockConfig {
     /// How many commands may hold the lock at once. The loop's own build and a
     /// hand switch hold it alone, whatever this says.
     pub seats: u32,
-    /// Memory that must be free before one starts beside another.
+    /// The memory a command needs when it does not say (`hold --need-mib`).
+    /// This much must be free before it starts beside another.
     pub beside_need_mib: u64,
+    /// What the commands that run at once may need together, by what each said
+    /// it needs and not by what it has taken so far. `0` counts nothing.
+    pub budget_mib: u64,
     /// How long the one that started last is left to grow before another
     /// starts beside it.
     pub beside_after_seconds: u64,
@@ -241,6 +245,7 @@ impl Default for BuildLockConfig {
             in_order: true,
             seats: 1,
             beside_need_mib: 12288,
+            budget_mib: 0,
             beside_after_seconds: 300,
         }
     }
