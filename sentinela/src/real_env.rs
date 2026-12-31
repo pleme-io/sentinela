@@ -27,6 +27,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tsunagu::exec::{BoundedRun, OnTimeout, PollAction, Progress};
 use url::Url;
 
+use crate::turns::Turn;
+
 /// The nix system profile whose generation number a switch advances.
 const SYSTEM_PROFILE: &str = "/nix/var/nix/profiles/system";
 /// The closure the machine is running (NixOS and nix-darwin both keep it).
@@ -1295,8 +1297,20 @@ impl RealEnv {
     ) -> Result<Option<File>, EnvError> {
         let start = std::time::Instant::now();
         let mut last_holder = String::new();
+        let lock = &self.cfg.build_lock;
+        // A line that can not be written to is no reason to build nothing.
+        let turn = (lock.enabled && lock.in_order)
+            .then(|| Turn::take(Path::new(&lock.path)))
+            .and_then(Result::ok);
         loop {
-            match self.build_guard() {
+            let before = turn.as_ref().and_then(|turn| turn.before().ok()).unwrap_or(0);
+            let free = if before == 0 {
+                self.build_guard()
+            } else {
+                let holder = self.build_lock_holder().unwrap_or_else(|| "nobody yet".to_owned());
+                Err(EnvError::BuildBusy(format!("{holder}, with {before} before this one")))
+            };
+            match free {
                 Err(EnvError::BuildBusy(holder)) => {
                     if start.elapsed() >= wait {
                         return Err(EnvError::BuildBusy(format!(
@@ -2348,6 +2362,7 @@ mod tests {
             build_lock: sentinela_config::BuildLockConfig {
                 enabled: true,
                 path: path.to_string_lossy().into_owned(),
+                ..sentinela_config::BuildLockConfig::default()
             },
             ..SentinelaConfig::default()
         });
@@ -2357,6 +2372,7 @@ mod tests {
             build_lock: sentinela_config::BuildLockConfig {
                 enabled: false,
                 path: path.to_string_lossy().into_owned(),
+                ..sentinela_config::BuildLockConfig::default()
             },
             ..SentinelaConfig::default()
         });
@@ -2415,6 +2431,7 @@ mod tests {
                 build_lock: sentinela_config::BuildLockConfig {
                     enabled,
                     path: dir.path().join("host.lock").to_string_lossy().into_owned(),
+                    ..sentinela_config::BuildLockConfig::default()
                 },
                 ..SentinelaConfig::default()
             })
@@ -2437,6 +2454,41 @@ mod tests {
     }
 
     #[test]
+    fn the_host_build_lock_goes_to_the_one_that_waited_longest() {
+        let _fork_free = fork_free();
+        let dir = tempfile::tempdir().unwrap();
+        let env = std::sync::Arc::new(RealEnv::new(SentinelaConfig {
+            build_lock: sentinela_config::BuildLockConfig {
+                enabled: true,
+                path: dir.path().join("host.lock").to_string_lossy().into_owned(),
+                in_order: true,
+            },
+            ..SentinelaConfig::default()
+        }));
+        let ms = std::time::Duration::from_millis;
+        let held = env.hold_build_lock("the first", ms(0), &mut |_| {}).unwrap();
+        let took = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let waiters: Vec<_> = (0..6_u64)
+            .map(|n| {
+                let (env, took) = (env.clone(), took.clone());
+                let waiter = std::thread::spawn(move || {
+                    // The later one came, the more often it asks.
+                    let slot = env.build_guard_waiting(ms(60_000), ms(70 - 12 * n), "test", &mut |_| {});
+                    let slot = slot.unwrap().expect("a slot");
+                    took.lock().unwrap().push(n);
+                    std::thread::sleep(ms(5));
+                    drop(slot);
+                });
+                std::thread::sleep(ms(40));
+                waiter
+            })
+            .collect();
+        drop(held);
+        waiters.into_iter().for_each(|w| w.join().unwrap());
+        assert_eq!(*took.lock().unwrap(), [0, 1, 2, 3, 4, 5]);
+    }
+
+    #[test]
     fn a_hand_switch_waits_for_the_host_build_lock_within_its_bound_and_then_takes_it() {
         use fs4::fs_std::FileExt;
         let dir = tempfile::tempdir().unwrap();
@@ -2448,6 +2500,7 @@ mod tests {
             build_lock: sentinela_config::BuildLockConfig {
                 enabled: true,
                 path: path.to_string_lossy().into_owned(),
+                ..sentinela_config::BuildLockConfig::default()
             },
             ..SentinelaConfig::default()
         });

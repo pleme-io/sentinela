@@ -92,6 +92,13 @@ A build leads its own process group, so a service restart does not reach it. At
 start, `run` stops a `build` of its own `flake_url` whose parent is gone
 (`sentinela/src/left_build.rs`), never a switch. `stop_left_builds: false` is off.
 
+## The build lock goes to the one that waited longest
+
+`hold` and `hand-switch` wait in one line beside the lock (`<path>.line`,
+`sentinela/src/turns.rs`): a place is a locked file, so one whose waiter died is
+passed over. `build_lock.in_order: false` is off: whoever asks first. The loop's
+own tick never waits, so it stands in no line.
+
 ## A new config is loaded by exiting between ticks
 
 `run` exits 0 between ticks when its config path's resolved target moved; the

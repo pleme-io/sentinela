@@ -220,6 +220,10 @@ pub const HOST_BUILD_LOCK_PATH: &str = "/tmp/pleme-host-build.lock";
 pub struct BuildLockConfig {
     pub enabled: bool,
     pub path: String,
+    /// Those that wait take the lock in the order they came. Off: whoever asks
+    /// at the moment it is free. This loop's own tick never waits, so it is in
+    /// no line either way.
+    pub in_order: bool,
 }
 
 impl Default for BuildLockConfig {
@@ -227,6 +231,7 @@ impl Default for BuildLockConfig {
         Self {
             enabled: false,
             path: HOST_BUILD_LOCK_PATH.to_owned(),
+            in_order: true,
         }
     }
 }
