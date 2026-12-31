@@ -49,16 +49,8 @@ until HEAD moves (`ReceiptChain::quarantined_rev`). Probe entries are an open
 list parsed one at a time: a malformed entry is refused by name and its
 siblings load. Kinds: `command` only (no HTTP client in the default build).
 Not the no-downgrade rule: that is about git history, this about the system
-profile. Code: `sentinela-core/src/probation.rs` + the probation methods in
+profile. On NixOS: [docs/rollback-nixos.md](docs/rollback-nixos.md). Code: `sentinela-core/src/probation.rs` + the probation methods in
 `fsm.rs`.
-
-On NixOS the rollback's `switch-to-configuration` runs with `NIXOS_NO_CHECK=1`
-(a pre-switch gate that holds forward moves, like plo's engenho restart gate,
-must not hold the switch that undoes one), and "which generation" means the one
-whose closure RUNS (`/run/current-system`), not the one the profile names: a
-rollback flips the profile before it activates, so a failed activation must not
-read as rolled back. `rollback_to` returns Ok only once the restored generation
-is running (`real_env::rollback_steps`, `real_env::running_generation`).
 
 ## Revision policy: `head` (default) or `green`
 
@@ -86,18 +78,10 @@ A new HEAD waits in `settling` for `head_quiet_seconds` (default 600, `0` =
 off); a newer HEAD restarts the wait. `head_quiet_max_seconds` (default 3600)
 bounds it; a deferral releases it once. [Detail](docs/quiet-window.md).
 
-## A build left behind is stopped at start
+## Builds: one line for the lock, none left behind
 
-A build leads its own process group, so a service restart does not reach it. At
-start, `run` stops a `build` of its own `flake_url` whose parent is gone
-(`sentinela/src/left_build.rs`), never a switch. `stop_left_builds: false` is off.
-
-## The build lock goes to the one that waited longest
-
-`hold` and `hand-switch` wait in one line beside the lock (`<path>.line`,
-`sentinela/src/turns.rs`): a place is a locked file, so one whose waiter died is
-passed over. `build_lock.in_order: false` is off: whoever asks first. The loop's
-own tick never waits, so it stands in no line.
+The longest waiter gets the lock; a build whose parent is gone is stopped at
+start: [docs/builds.md](docs/builds.md).
 
 ## A new config is loaded by exiting between ticks
 
