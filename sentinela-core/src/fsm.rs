@@ -634,7 +634,11 @@ impl Sentinela {
         // A deferral already waited out the quiet window and spent a build;
         // making the HEAD that superseded it wait a fresh window again is what
         // held rio for 10+ minutes after one deferral on 2026-10-27.
-        if self.cfg.build_newer_after_deferral && matches!(outcome, TickOutcome::Deferred { .. }) {
+        // One that stands in line for the build lock waited as well: settling
+        // again costs it its place, and where many push it is never the first.
+        if self.cfg.build_newer_after_deferral
+            && matches!(outcome, TickOutcome::Deferred { .. } | TickOutcome::BuildDeferred { .. })
+        {
             self.quiet.release();
         }
         if self.cfg.land_on_head_move && matches!(outcome, TickOutcome::DeployedBehind { .. }) {
@@ -3744,6 +3748,26 @@ mod tests {
         env.push_probe(Ok(Some(rev(1))));
         env.push_probe(Ok(Some(rev(1))));
         assert!(matches!(s.tick(&env), TickOutcome::Deployed { .. }), "and the next tick builds at once");
+    }
+
+    #[test]
+    fn a_push_while_it_stands_in_line_does_not_make_it_settle_again() {
+        let kinds = |build_newer_after_deferral| {
+            let env = MockEnv::default();
+            env.set_build_result(Err(EnvError::BuildBusy("pid 7 · closure-gate".into())));
+            let mut s = Sentinela::new(LoopConfig {
+                build_newer_after_deferral,
+                ..cfg_quiet(600, 3600)
+            });
+            [(0, 1), (600_000, 1), (630_000, 2), (660_000, 2), (690_000, 3)].map(|(at, head)| {
+                env.set_now_ms(at);
+                env.push_probe(Ok(Some(rev(head))));
+                s.tick(&env).kind()
+            })
+        };
+        let waits = "buildDeferred";
+        assert_eq!(kinds(true), ["settling", waits, waits, waits, waits]);
+        assert_eq!(kinds(false), ["settling", waits, "settling", "settling", "settling"]);
     }
 
     #[test]

@@ -342,7 +342,9 @@ pub struct LoopConfig {
     pub head_quiet_max_seconds: u64,
     /// A deferral releases the quiet window for the next admission, so the
     /// HEAD that superseded the build is built on the next tick rather than
-    /// after a fresh `head_quiet_seconds`. `false` makes every HEAD wait.
+    /// after a fresh `head_quiet_seconds`. So does a build that waits for the
+    /// host build lock, which keeps its place in the line. `false` makes every
+    /// HEAD wait.
     pub build_newer_after_deferral: bool,
     /// A build that finishes against a moved HEAD activates at once when it
     /// is an ancestor of that HEAD and a descendant of what this node last
