@@ -802,11 +802,12 @@ impl GitopsEnv for RealEnv {
                 return Ok(());
             }
             DeployTarget::Held(why) => {
+                self.leave_the_line();
                 return Err(EnvError::BuildBusy(["armed: ", &why.to_string()].concat()));
             }
             DeployTarget::Flake { .. } => {}
         }
-        self.memory_guard(available_mib())?;
+        self.room_to_build(available_mib())?;
         // Through the driver seam, not `run_rebuild` directly: this is the
         // one axis an in-process sui driver replaces, and everything else in
         // this impl (probe, chain, generation read) stays shared.
@@ -1546,9 +1547,15 @@ impl RealEnv {
         if place.is_none() {
             *place = self.stand_in_line();
         }
-        let held = self.build_guard_at(place.as_ref(), Company::Alone)?;
-        *place = None;
-        Ok(held)
+        self.build_guard_at(place.as_ref(), Company::Alone)
+    }
+
+    /// The loop's turn is used up when its build starts. One that came to the
+    /// front and found too little memory is still the next.
+    fn room_to_build(&self, available: Option<u64>) -> Result<(), EnvError> {
+        self.memory_guard(available)?;
+        self.leave_the_line();
+        Ok(())
     }
 
     /// After a tick that waits for no build lock: a place kept by a loop with
@@ -2876,6 +2883,10 @@ pub mod tests {
                     in_order: true,
                     ..sentinela_config::BuildLockConfig::default()
                 },
+                build_memory: sentinela_config::BuildMemoryConfig {
+                    need_mib: 100,
+                    ..sentinela_config::BuildMemoryConfig::default()
+                },
                 ..SentinelaConfig::default()
             })
         };
@@ -2888,6 +2899,11 @@ pub mod tests {
         drop(held);
         assert!(ask(100).is_err(), "free, and yet the loop is before it");
         let own = the_loop.build_guard_of_the_loop().unwrap().expect("its turn");
+        assert!(the_loop.room_to_build(Some(99)).is_err());
+        drop(own);
+        assert!(ask(100).is_err(), "short of memory, and still the next");
+        let own = the_loop.build_guard_of_the_loop().unwrap().expect("its turn");
+        the_loop.room_to_build(Some(100)).unwrap();
         assert!(ask(20).is_err());
         drop(own);
         drop(ask(0).unwrap().expect("nobody is before it"));
