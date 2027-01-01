@@ -29,6 +29,7 @@ mod probation;
 mod quiet;
 mod receipt;
 mod rev;
+mod switch_units;
 
 pub use busy::{BusyDeferral, BusyGate, BusyOverride, BusyReading, ProbeReading};
 pub use checks::{
@@ -47,6 +48,7 @@ pub use receipt::{
 };
 pub use quiet::QuietWindow;
 pub use rev::{Rev, RevError};
+pub use switch_units::only_ignored_units_failed;
 
 #[cfg(any(test, feature = "mock"))]
 pub use env::MockEnv;

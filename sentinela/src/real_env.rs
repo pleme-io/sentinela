@@ -1132,6 +1132,22 @@ impl GitopsEnv for RealEnv {
 }
 
 impl RealEnv {
+    /// What a switch said about itself; `Err` carries its words. See
+    /// `switch_ignores_units`.
+    fn switch_verdict(&self, out: &std::process::Output) -> Result<(), String> {
+        if out.status.success() {
+            return Ok(());
+        }
+        let said = String::from_utf8_lossy(&out.stderr);
+        match sentinela_core::only_ignored_units_failed(&said, &self.cfg.switch_ignores_units) {
+            Some(units) => {
+                tracing::warn!(units = %units.join(", "), "switched; the failed units do not count");
+                Ok(())
+            }
+            None => Err(said.trim().to_owned()),
+        }
+    }
+
     fn run_activation(
         &self,
         steps: &[RollbackStep],
@@ -1153,11 +1169,8 @@ impl RealEnv {
                 .on_timeout(on_timeout)
                 .run(cmd)
                 .map_err(|e| exec_err(program, &e, err))?;
-            if !out.status.success() {
-                return Err(err(
-                    [program.as_str(), ": ", String::from_utf8_lossy(&out.stderr).trim()].concat(),
-                ));
-            }
+            self.switch_verdict(&out)
+                .map_err(|said| err([program.as_str(), ": ", &said].concat()))?;
         }
         Ok(())
     }
@@ -3502,6 +3515,37 @@ mod tests {
         })
     }
 
+    #[test]
+    fn a_switch_whose_failed_units_do_not_count_has_switched() {
+        let dir = std::env::temp_dir().join(format!("sentinela-verdict-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let says = |units: &str| RollbackStep {
+            argv: vec![
+                "/bin/sh".to_owned(),
+                "-c".to_owned(),
+                [
+                    "echo 'activating the configuration...' >&2; echo 'warning: the following units failed: ",
+                    units,
+                    "' >&2; exit 4",
+                ]
+                .concat(),
+            ],
+            env: Vec::new(),
+        };
+        let switch = |ignored: &[&str], units: &str| {
+            let mut env = env_with_state(&dir);
+            env.cfg.switch_ignores_units = ignored.iter().map(|u| (*u).to_owned()).collect();
+            env.run_activation(&[says(units)], "switch", EnvError::SwitchFailed)
+        };
+        assert!(switch(&["a.service", "b.service"], "a.service, b.service").is_ok());
+        for (ignored, units) in [(&[][..], "a.service"), (&["a.service"][..], "a.service, b.service")] {
+            match switch(ignored, units) {
+                Err(EnvError::SwitchFailed(said)) => assert!(said.contains(units), "{said}"),
+                other => panic!("{units} must fail the switch, got {other:?}"),
+            }
+        }
+    }
+
     /// The regression this bounding pass nearly SHIPPED.
     ///
     /// `run_git` routes every git call through `BoundedRun`, whose DEFAULT
@@ -4054,13 +4098,7 @@ impl RebuildDriver for ShellDriver<'_> {
 
     fn switch(&self, flake_ref: &str) -> Result<(), EnvError> {
         let out = self.env.run_rebuild_ref("switch", flake_ref)?;
-        if out.status.success() {
-            Ok(())
-        } else {
-            Err(EnvError::SwitchFailed(
-                String::from_utf8_lossy(&out.stderr).trim().to_owned(),
-            ))
-        }
+        self.env.switch_verdict(&out).map_err(EnvError::SwitchFailed)
     }
 
     fn name(&self) -> &'static str {

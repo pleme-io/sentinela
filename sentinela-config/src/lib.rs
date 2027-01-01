@@ -479,6 +479,11 @@ pub struct SentinelaConfig {
     /// `docs/`. A HEAD that changes nothing else is passed over. None is off,
     /// in both tiers.
     pub inert_paths: Vec<String>,
+    /// Units whose failure is not a failed switch, by full name
+    /// (`kensa-mirror-cwe.service`). NixOS reports a switch as failed while any
+    /// unit of the machine waits for a retry, also one the switch never
+    /// touched. None is off, in both tiers.
+    pub switch_ignores_units: Vec<String>,
     /// Which revision may be deployed: `head` (both tiers; today's
     /// behaviour) or `{green: {required: [...]}}`.
     pub revision_policy: RevisionPolicyConfig,
@@ -1063,6 +1068,7 @@ impl shikumi::TieredConfig for SentinelaConfig {
             },
             defer_while: DeferWhileConfig::default(),
             inert_paths: Vec::new(),
+            switch_ignores_units: Vec::new(),
             revision_policy: RevisionPolicyConfig::Head,
             deploy_source: DeploySourceConfig::Flake,
             stop_left_builds: false,
@@ -1108,6 +1114,7 @@ impl shikumi::TieredConfig for SentinelaConfig {
             rollback: RollbackConfig::default(),
             defer_while: DeferWhileConfig::default(),
             inert_paths: Vec::new(),
+            switch_ignores_units: Vec::new(),
             // HEAD: today's behaviour. A node opts into `green`.
             revision_policy: RevisionPolicyConfig::Head,
             deploy_source: DeploySourceConfig::Flake,
@@ -1356,6 +1363,7 @@ mod tests {
             rollback: RollbackConfig::default(),
             defer_while: DeferWhileConfig::default(),
             inert_paths: Vec::new(),
+            switch_ignores_units: Vec::new(),
             revision_policy: RevisionPolicyConfig::Head,
             deploy_source: DeploySourceConfig::Flake,
             stop_left_builds: true,
