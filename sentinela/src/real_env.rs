@@ -1334,7 +1334,7 @@ impl RealEnv {
         bound: &str,
         announce: &mut dyn FnMut(&str),
     ) -> Result<Option<File>, EnvError> {
-        self.guard_waiting(wait, poll, bound, announce, &|| Company::Alone)
+        self.guard_waiting(wait, poll, bound, announce, &|| Company::Alone, &mut || None)
     }
 
     fn guard_waiting(
@@ -1344,6 +1344,7 @@ impl RealEnv {
         bound: &str,
         announce: &mut dyn FnMut(&str),
         company: &dyn Fn() -> Company,
+        aside: &mut dyn FnMut() -> Option<File>,
     ) -> Result<Option<File>, EnvError> {
         let start = std::time::Instant::now();
         let mut last_holder = String::new();
@@ -1351,6 +1352,9 @@ impl RealEnv {
         loop {
             match self.build_guard_at(turn.as_ref(), company()) {
                 Err(EnvError::BuildBusy(holder)) => {
+                    if let Some(place) = aside() {
+                        return Ok(Some(place));
+                    }
                     if start.elapsed() >= wait {
                         return Err(EnvError::BuildBusy(format!(
                             "{holder}; waited {}s, the bound set by {bound}",
@@ -1371,30 +1375,73 @@ impl RealEnv {
         }
     }
 
-    /// Take the host build lock for a command that is not this loop's, waiting
-    /// at most `wait`. `None` when this host declares no build lock.
-    ///
-    /// # Errors
-    /// [`EnvError::BuildBusy`] naming the holder when the wait ran out.
-    pub fn hold_build_lock(
+    #[cfg(test)]
+    fn hold_build_lock(
         &self,
         name: &str,
         need_mib: Option<u64>,
         wait: std::time::Duration,
         announce: &mut dyn FnMut(&str),
     ) -> Result<Option<File>, EnvError> {
+        self.hold_a_place(name, need_mib, None, wait, announce).map(|place| place._held)
+    }
+
+    /// Take the host build lock for a command that is not this loop's, waiting
+    /// at most `wait`. One that says it is small and ends within `at_most` need
+    /// not wait for its turn.
+    ///
+    /// # Errors
+    /// [`EnvError::BuildBusy`] naming the holder when the wait ran out.
+    pub fn hold_a_place(
+        &self,
+        name: &str,
+        need_mib: Option<u64>,
+        at_most: Option<std::time::Duration>,
+        wait: std::time::Duration,
+        announce: &mut dyn FnMut(&str),
+    ) -> Result<Place, EnvError> {
         let need = need_mib.unwrap_or(self.cfg.build_lock.beside_need_mib);
-        let mut slot = self.guard_waiting(
+        let mut beside_the_line = false;
+        let mut held = self.guard_waiting(
             wait,
             std::time::Duration::from_secs(1),
             "--wait-seconds",
             announce,
             &|| Company::Beside { need, available: available_mib() },
+            &mut || {
+                let place = self.short_place(need, at_most?, available_mib());
+                beside_the_line = place.is_some();
+                place
+            },
         )?;
-        if let Some(file) = &mut slot {
+        if let Some(file) = &mut held {
             stamp_holder(file, &[name, NEEDS, &need.to_string(), " MiB"].concat());
         }
-        Ok(slot)
+        Ok(Place { _held: held, beside_the_line })
+    }
+
+    fn short_seat(&self) -> PathBuf {
+        PathBuf::from([&self.cfg.build_lock.path, ".short"].concat())
+    }
+
+    /// The one place outside the line. Only beside holders that said what they
+    /// need: one that holds the lock alone, and one that waits to, meet no new
+    /// neighbour.
+    fn short_place(
+        &self,
+        need: u64,
+        at_most: std::time::Duration,
+        available: Option<u64>,
+    ) -> Option<File> {
+        let short = &self.cfg.build_lock.short;
+        let fits = self.cfg.build_lock.enabled
+            && need <= short.max_need_mib
+            && at_most.as_secs() <= short.max_seconds
+            && available.is_some_and(|free| free >= need.saturating_add(short.reserve_mib));
+        let holders: Vec<String> = self.seats().iter().filter_map(|seat| held_by(seat)).collect();
+        (fits && !holders.is_empty() && holders.iter().all(|who| needs(who).is_some()))
+            .then(|| acquire_switch_lock(&self.short_seat()).ok())
+            .flatten()
     }
 
     /// Who holds the host build lock now, and since when; `None` when it is
@@ -1404,7 +1451,12 @@ impl RealEnv {
         if !self.cfg.build_lock.enabled {
             return None;
         }
-        let holders: Vec<String> = self.seats().iter().filter_map(|seat| held_by(seat)).collect();
+        let holders: Vec<String> = self
+            .seats()
+            .iter()
+            .chain(std::iter::once(&self.short_seat()))
+            .filter_map(|seat| held_by(seat))
+            .collect();
         (!holders.is_empty()).then(|| holders.join("; "))
     }
 
@@ -1451,6 +1503,9 @@ impl RealEnv {
             if !grown {
                 return busy(&format!("; it has {}s to grow first", lock.beside_after_seconds));
             }
+        }
+        if let (Company::Alone, Some(who)) = (company, held_by(&self.short_seat())) {
+            return Err(EnvError::BuildBusy(who));
         }
         let mut why = EnvError::BuildBusy("nobody yet".to_owned());
         for seat in seats.iter().filter(|seat| !held.iter().any(|(taken, _)| taken == seat)) {
@@ -1843,7 +1898,7 @@ fn meminfo_available_mib(text: &str) -> Option<u64> {
     Some(kib / 1024)
 }
 
-fn available_mib() -> Option<u64> {
+pub fn available_mib() -> Option<u64> {
     meminfo_available_mib(&std::fs::read_to_string("/proc/meminfo").ok()?)
 }
 
@@ -2123,6 +2178,14 @@ fn exec_err(tool: &str, e: &std::io::Error, fallback: impl FnOnce(String) -> Env
     }
 }
 
+/// What a `hold` got: nothing to hold on a host without a build lock.
+#[derive(Debug)]
+pub struct Place {
+    /// Kept for as long as the command runs; letting go is its drop.
+    pub _held: Option<File>,
+    pub beside_the_line: bool,
+}
+
 /// Whether a build may share the host with one that already runs.
 #[derive(Debug, Clone, Copy)]
 enum Company {
@@ -2327,7 +2390,7 @@ fn current_generation() -> Option<Generation> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
     /// A config whose probe points at the fleet's real repo, with `token`
@@ -2540,6 +2603,7 @@ mod tests {
     #[test]
     fn a_held_host_build_lock_defers_the_build_and_an_unconfigured_one_is_never_read() {
         use fs4::fs_std::FileExt;
+        let _fork_free = fork_free();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("host-build.lock");
         let holder = File::options().create(true).truncate(false).write(true).open(&path).unwrap();
@@ -2755,6 +2819,49 @@ mod tests {
         assert!(ask(&env, 200).is_ok());
         drop((first, second));
         assert!(ask(&env, 5000).unwrap().is_some(), "alone, one may need more than the budget");
+    }
+
+    #[test]
+    fn a_small_and_short_command_passes_the_line_and_never_joins_one_that_is_alone() {
+        let _fork_free = fork_free();
+        let dir = tempfile::tempdir().unwrap();
+        let on = |max_need_mib| {
+            RealEnv::new(SentinelaConfig {
+                build_lock: sentinela_config::BuildLockConfig {
+                    enabled: true,
+                    path: dir.path().join("host.lock").to_string_lossy().into_owned(),
+                    seats: 2,
+                    short: sentinela_config::ShortLaneConfig {
+                        max_need_mib,
+                        max_seconds: 60,
+                        reserve_mib: 50,
+                        stop_below_mib: 10,
+                    },
+                    ..sentinela_config::BuildLockConfig::default()
+                },
+                ..SentinelaConfig::default()
+            })
+        };
+        let env = on(100);
+        let secs = std::time::Duration::from_secs;
+        let zero = secs(0);
+        assert!(env.short_place(100, secs(60), Some(150)).is_none(), "nobody runs: the line is the way");
+
+        let big = env.hold_build_lock("big", Some(700), zero, &mut |_| {}).unwrap();
+        assert!(on(0).short_place(100, secs(60), Some(150)).is_none(), "off");
+        assert!(env.short_place(101, secs(60), Some(999)).is_none(), "not small");
+        assert!(env.short_place(100, secs(61), Some(999)).is_none(), "not short");
+        assert!(env.short_place(100, secs(60), Some(149)).is_none(), "no reserve");
+        assert!(env.short_place(100, secs(60), None).is_none(), "memory can not be read");
+        let _waits = env.stand_in_line();
+        let small = env.short_place(100, secs(60), Some(150)).expect("past the one that waits");
+        assert!(env.short_place(100, secs(60), Some(999)).is_none(), "one at a time");
+        drop(big);
+        assert!(env.take_a_seat(Company::Alone).is_err(), "the loop waits for its end too");
+        drop(small);
+        let alone = env.take_a_seat(Company::Alone).unwrap().expect("nobody is left");
+        assert!(env.short_place(100, secs(60), Some(999)).is_none(), "alone is alone");
+        drop(alone);
     }
 
     #[test]
@@ -3332,7 +3439,7 @@ mod tests {
 
     /// Take [`FORK_FREE`], surviving a poisoned mutex — a panic in one test
     /// must not cascade into unrelated failures in the others.
-    fn fork_free() -> std::sync::MutexGuard<'static, ()> {
+    pub fn fork_free() -> std::sync::MutexGuard<'static, ()> {
         FORK_FREE
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)

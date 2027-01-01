@@ -235,6 +235,35 @@ pub struct BuildLockConfig {
     /// How long the one that started last is left to grow before another
     /// starts beside it.
     pub beside_after_seconds: u64,
+    /// One more place, for a command that is small and ends soon.
+    pub short: ShortLaneConfig,
+}
+
+/// A `hold` that says it is small (`--need-mib`) and short (`--at-most`) runs
+/// beside those that hold a seat, outside the line and the budget, one at a
+/// time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ShortLaneConfig {
+    /// The most such a command may need. `0` is off: it stands in the line.
+    pub max_need_mib: u64,
+    /// The longest time it may ask for.
+    pub max_seconds: u64,
+    /// What must be free beyond its need before it starts.
+    pub reserve_mib: u64,
+    /// It is stopped when less than this is free.
+    pub stop_below_mib: u64,
+}
+
+impl Default for ShortLaneConfig {
+    fn default() -> Self {
+        Self {
+            max_need_mib: 0,
+            max_seconds: 900,
+            reserve_mib: 6144,
+            stop_below_mib: 4096,
+        }
+    }
 }
 
 impl Default for BuildLockConfig {
@@ -247,6 +276,7 @@ impl Default for BuildLockConfig {
             beside_need_mib: 12288,
             budget_mib: 0,
             beside_after_seconds: 300,
+            short: ShortLaneConfig::default(),
         }
     }
 }

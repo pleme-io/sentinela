@@ -13,6 +13,7 @@
 mod introspect;
 mod left_build;
 mod real_env;
+mod short;
 mod turns;
 
 use clap::{Parser, Subcommand};
@@ -90,6 +91,12 @@ enum Cmd {
         /// own `beside_need_mib` counts.
         #[arg(long)]
         need_mib: Option<u64>,
+        /// The longest the command may run, in seconds; then it is stopped
+        /// (exit 124). One that is also small may pass the line, where the
+        /// host allows it (`build_lock.short`), and is then stopped as well
+        /// when memory runs short (exit 75).
+        #[arg(long)]
+        at_most: Option<u64>,
         /// The command and its arguments, after `--`.
         #[arg(last = true, required = true)]
         command: Vec<String>,
@@ -121,8 +128,8 @@ fn main() -> std::process::ExitCode {
         Cmd::TickOnce => tick_once(&cfg),
         Cmd::RollbackTo { generation } => rollback_to(&cfg, generation),
         Cmd::HandSwitch { rev } => hand_switch(&cfg, &rev),
-        Cmd::Hold { name, wait_seconds, need_mib, command } => {
-            hold(cfg, &name, wait_seconds, need_mib, &command)
+        Cmd::Hold { name, wait_seconds, need_mib, at_most, command } => {
+            hold(cfg, &name, wait_seconds, need_mib, at_most, &command)
         }
     }
 }
@@ -132,14 +139,18 @@ fn hold(
     name: &str,
     wait_seconds: u64,
     need_mib: Option<u64>,
+    at_most: Option<u64>,
     command: &[String],
 ) -> std::process::ExitCode {
     let Some((program, args)) = command.split_first() else {
         return std::process::ExitCode::FAILURE;
     };
-    let _slot = match RealEnv::new(cfg).hold_build_lock(
+    let floor = cfg.build_lock.short.stop_below_mib;
+    let at_most = at_most.map(std::time::Duration::from_secs);
+    let slot = match RealEnv::new(cfg).hold_a_place(
         name,
         need_mib,
+        at_most,
         std::time::Duration::from_secs(wait_seconds),
         &mut |said| tracing::info!("{said}"),
     ) {
@@ -149,8 +160,28 @@ fn hold(
             return std::process::ExitCode::FAILURE;
         }
     };
-    match std::process::Command::new(program).args(args).status() {
-        Ok(status) => {
+    let mut run = std::process::Command::new(program);
+    run.args(args);
+    let ended = match at_most {
+        None => run.status().map(short::End::Itself),
+        Some(at_most) => short::run(
+            run,
+            at_most,
+            if slot.beside_the_line { floor } else { 0 },
+            std::time::Duration::from_secs(1),
+            &real_env::available_mib,
+        ),
+    };
+    match ended {
+        Ok(short::End::OutOfTime) => {
+            tracing::error!(?at_most, "hold: stopped, its time is over");
+            std::process::ExitCode::from(124)
+        }
+        Ok(short::End::OutOfMemory(free)) => {
+            tracing::error!(free_mib = free, floor_mib = floor, "hold: stopped, memory is short");
+            std::process::ExitCode::from(75)
+        }
+        Ok(short::End::Itself(status)) => {
             use std::os::unix::process::ExitStatusExt;
             let code = status.code().or_else(|| status.signal().map(|s| 128 + s)).unwrap_or(1);
             std::process::ExitCode::from(u8::try_from(code).unwrap_or(1))

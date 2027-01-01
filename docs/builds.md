@@ -24,6 +24,20 @@ the line starts first.
 enough: on rio, 2026-12-31, four started with 12 GiB free each time, one test
 then grew to 9 GB, and earlyoom stopped five compilers.
 
+## A small and short one need not wait
+
+`hold --at-most SECONDS` bounds any command: it is stopped when they are over
+(exit 124). With `build_lock.short.max_need_mib` above 0, one that needs no more
+than that and ends within `short.max_seconds` (900) starts beside the others,
+outside line and budget, when its need plus `short.reserve_mib` (6144) is free.
+It is stopped (exit 75) when less than `short.stop_below_mib` (4096) is free.
+One at a time, and never beside the loop's own build or a hand switch: when the
+last seat empties for them, no new one starts. Receipt: on rio, 2027-01-01, a
+four-minute image build waited over an hour behind two landings.
+
+It leads its own process group: Ctrl-C on a `hold --at-most` ends the `hold` and
+not the command.
+
 ## The evaluation runs apart from the build
 
 nix holds a whole evaluation in memory until its build ends: 17 GB for 2.5 hours
