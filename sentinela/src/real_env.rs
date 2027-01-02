@@ -1435,7 +1435,8 @@ impl RealEnv {
 
     /// The one place outside the line. Only beside holders that said what they
     /// need: one that holds the lock alone, and one that waits to, meet no new
-    /// neighbour.
+    /// neighbour. Beside nobody when the loop's own build could not start
+    /// either: it may stand at the front and wait for memory.
     fn short_place(
         &self,
         need: u64,
@@ -1448,7 +1449,8 @@ impl RealEnv {
             && at_most.as_secs() <= short.max_seconds
             && available.is_some_and(|free| free >= need.saturating_add(short.reserve_mib));
         let holders: Vec<String> = self.seats().iter().filter_map(|seat| held_by(seat)).collect();
-        (fits && !holders.is_empty() && holders.iter().all(|who| needs(who).is_some()))
+        let loop_waits = memory_hold(available, &self.cfg.build_memory, 0).is_some();
+        (fits && (!holders.is_empty() || loop_waits) && holders.iter().all(|who| needs(who).is_some()))
             .then(|| acquire_switch_lock(&self.short_seat()).ok())
             .flatten()
     }
@@ -2898,6 +2900,42 @@ pub mod tests {
         let alone = env.take_a_seat(Company::Alone).unwrap().expect("nobody is left");
         assert!(env.short_place(100, secs(60), Some(999)).is_none(), "alone is alone");
         drop(alone);
+    }
+
+    #[test]
+    fn a_small_and_short_command_passes_a_build_that_waits_for_memory() {
+        let _fork_free = fork_free();
+        let dir = tempfile::tempdir().unwrap();
+        let env = RealEnv::new(SentinelaConfig {
+            build_lock: sentinela_config::BuildLockConfig {
+                enabled: true,
+                path: dir.path().join("host.lock").to_string_lossy().into_owned(),
+                in_order: true,
+                short: sentinela_config::ShortLaneConfig {
+                    max_need_mib: 100,
+                    max_seconds: 60,
+                    reserve_mib: 50,
+                    stop_below_mib: 10,
+                },
+                ..sentinela_config::BuildLockConfig::default()
+            },
+            build_memory: sentinela_config::BuildMemoryConfig {
+                need_mib: 1000,
+                max_wait_seconds: 3600,
+            },
+            ..SentinelaConfig::default()
+        });
+        let minute = std::time::Duration::from_secs(60);
+        drop(env.build_guard_of_the_loop().unwrap().expect("the front"));
+        assert!(env.room_to_build(Some(999)).is_err());
+
+        assert!(env.short_place(100, minute, Some(1000)).is_none(), "the loop can build now");
+        assert!(env.short_place(100, minute, Some(149)).is_none(), "no reserve");
+        let small = env.short_place(100, minute, Some(999)).expect("past the one that waits");
+        assert!(env.short_place(100, minute, Some(999)).is_none(), "one at a time");
+        assert!(env.build_guard_of_the_loop().is_err(), "the loop waits for its end");
+        drop(small);
+        assert!(env.build_guard_of_the_loop().unwrap().is_some(), "and is still the next");
     }
 
     #[test]

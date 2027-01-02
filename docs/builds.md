@@ -42,6 +42,10 @@ One at a time, and never beside the loop's own build or a hand switch: when the
 last seat empties for them, no new one starts. Receipt: on rio, 2027-01-01, a
 four-minute image build waited over an hour behind two landings.
 
+It also passes an update at the front that waits for `build_memory.need_mib`
+while nothing runs. Receipt: on rio, 2027-01-02, one that lacked 400 MiB held
+seven jobs for 20 minutes on an idle machine.
+
 It leads its own process group: Ctrl-C on a `hold --at-most` ends the `hold` and
 not the command.
 
