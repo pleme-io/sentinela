@@ -671,7 +671,15 @@ impl RealEnv {
             .run(cmd);
         let seconds = start.elapsed().as_secs();
         match ran {
-            Ok(out) if out.status.success() => tracing::info!(seconds, "evaluated apart from the build"),
+            Ok(out) if out.status.success() => {
+                tracing::info!(seconds, "evaluated apart from the build");
+                let root = &self.cfg.evaluation_root;
+                if !root.is_empty() {
+                    if let Err(error) = keep_evaluation(Path::new(root), &out) {
+                        tracing::warn!(%error, %root, "the evaluation has no GC root; a collection can take it before the build");
+                    }
+                }
+            }
             Ok(out) => tracing::warn!(seconds, status = %out.status, "evaluation apart failed; the build evaluates"),
             Err(error) => tracing::warn!(seconds, %error, "evaluation apart failed; the build evaluates"),
         }
@@ -2044,6 +2052,27 @@ fn rebuild_argv(
     argv
 }
 
+/// Points `root` at the derivation `ran` printed last, in place of the one
+/// before. A `BoundedRun` returns what both streams printed as stderr.
+/// nix's evaluation cache answers the build with this path without looking if
+/// it is still in the store, so a collection between the two fails the build
+/// with "don't know how to build these paths".
+fn keep_evaluation(root: &Path, ran: &std::process::Output) -> std::io::Result<()> {
+    let printed = String::from_utf8_lossy(&ran.stderr);
+    let drv = printed
+        .lines()
+        .rev()
+        .find(|line| line.starts_with('/') && line.ends_with(".drv"))
+        .ok_or_else(|| std::io::Error::other("the evaluation printed no derivation"))?;
+    let next = root.with_extension("next");
+    match std::fs::remove_file(&next) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+        _ => {}
+    }
+    std::os::unix::fs::symlink(drv, &next)?;
+    std::fs::rename(&next, root)
+}
+
 /// The nix command that evaluates what `tool` would build from `flake_ref`
 /// (`<url>#<host>`) and builds nothing. `None` for a tool that runs no nix.
 fn evaluation_argv(
@@ -3269,6 +3298,26 @@ pub mod tests {
             "r#nixosConfigurations.h.config.system.build.toplevel"
         );
         assert_eq!(evaluation_argv(RebuildTool::Sui, "r#h", &[]), None);
+    }
+
+    #[test]
+    fn the_last_evaluation_is_kept_from_a_collection() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("evaluation");
+        let keep_evaluation = |root: &Path, merged: &str| {
+            let ran = std::process::Output {
+                status: std::process::ExitStatus::default(),
+                stdout: Vec::new(),
+                stderr: merged.as_bytes().to_vec(),
+            };
+            keep_evaluation(root, &ran)
+        };
+        keep_evaluation(&root, "/nix/store/a-system.drv\n").unwrap();
+        keep_evaluation(&root, "these derivations will be built:\n  /nix/store/c-part.drv\n/nix/store/b-system.drv\n").unwrap();
+        assert_eq!(std::fs::read_link(&root).unwrap(), Path::new("/nix/store/b-system.drv"));
+        assert!(keep_evaluation(&root, "\n").is_err());
+        assert_eq!(std::fs::read_link(&root).unwrap(), Path::new("/nix/store/b-system.drv"));
+        assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 1);
     }
 
     #[test]

@@ -444,6 +444,9 @@ pub struct SentinelaConfig {
     /// cache instead. An evaluation that fails is left to the build to report.
     /// `0` leaves the evaluation to the build.
     pub evaluate_apart_seconds: u64,
+    /// GC root that holds the last evaluation apart, so a collection between it
+    /// and its build takes nothing. Empty keeps none.
+    pub evaluation_root: String,
     /// Seconds of quiet AFTER the rebuild has printed `error:` before the
     /// daemon calls it wedged. Short on purpose, and safe to be short:
     /// unlike [`Self::build_silence_seconds`] this needs the failure to
@@ -922,6 +925,9 @@ pub const DEFAULT_SWITCH_TIMEOUT_SECONDS: u64 = 30 * 60;
 /// Default for [`SentinelaConfig::evaluate_apart_seconds`].
 pub const DEFAULT_EVALUATE_APART_SECONDS: u64 = 45 * 60;
 
+/// Default for [`SentinelaConfig::evaluation_root`].
+pub const DEFAULT_EVALUATION_ROOT: &str = "/nix/var/nix/gcroots/pleme-gitops-evaluation";
+
 /// Default for [`SentinelaConfig::build_silence_seconds`] — 30 minutes with
 /// no output at all. Sits well above the longest honest silent stretch (a
 /// single long crate compile) and a third of the 90-minute deadline, so a
@@ -1074,6 +1080,7 @@ impl shikumi::TieredConfig for SentinelaConfig {
             build_timeout_seconds: 0,
             build_silence_seconds: 0,
             evaluate_apart_seconds: 0,
+            evaluation_root: String::new(),
             build_error_quiet_seconds: 0,
             build_stall_seconds: 0,
             build_stall_path: DEFAULT_BUILD_STALL_PATH.to_owned(),
@@ -1125,6 +1132,7 @@ impl shikumi::TieredConfig for SentinelaConfig {
             build_timeout_seconds: DEFAULT_BUILD_TIMEOUT_SECONDS,
             build_silence_seconds: DEFAULT_BUILD_SILENCE_SECONDS,
             evaluate_apart_seconds: DEFAULT_EVALUATE_APART_SECONDS,
+            evaluation_root: DEFAULT_EVALUATION_ROOT.to_owned(),
             build_error_quiet_seconds: DEFAULT_BUILD_ERROR_QUIET_SECONDS,
             build_stall_seconds: 0,
             build_stall_path: DEFAULT_BUILD_STALL_PATH.to_owned(),
@@ -1376,6 +1384,7 @@ mod tests {
             build_timeout_seconds: 5400,
             build_silence_seconds: 1800,
             evaluate_apart_seconds: 0,
+            evaluation_root: String::new(),
             build_error_quiet_seconds: 60,
             build_stall_seconds: 1800,
             build_stall_path: "/nix/store".to_owned(),

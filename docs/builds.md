@@ -52,6 +52,11 @@ on ryn, 2026-12-31. So `nix path-info --derivation` evaluates first and exits,
 and the build reads nix's evaluation cache (22 MB). If it fails, the build
 evaluates and reports. `evaluate_apart_seconds` bounds it; `0` is off.
 
+The cache names a derivation without looking if it is still in the store. A
+collection between the two processes failed a build on ryn on 2027-01-01 ("don't
+know how to build these paths"). `evaluation_root` is the GC root that holds the
+last evaluation; empty keeps none.
+
 ## A build left behind is stopped at start
 
 A build leads its own process group, so a service restart does not reach it. At
