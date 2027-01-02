@@ -237,6 +237,9 @@ pub struct BuildLockConfig {
     pub beside_after_seconds: u64,
     /// One more place, for a command that is small and ends soon.
     pub short: ShortLaneConfig,
+    /// How many endings of `hold` commands are kept beside the lock
+    /// (`<path>.ended`), for whoever waits for one. `0` writes none.
+    pub kept_endings: u32,
 }
 
 /// A `hold` that says it is small (`--need-mib`) and short (`--at-most`) runs
@@ -277,6 +280,7 @@ impl Default for BuildLockConfig {
             budget_mib: 0,
             beside_after_seconds: 300,
             short: ShortLaneConfig::default(),
+            kept_endings: 0,
         }
     }
 }

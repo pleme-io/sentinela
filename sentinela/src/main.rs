@@ -10,6 +10,7 @@
 
 #![forbid(unsafe_code)]
 
+mod endings;
 mod introspect;
 mod left_build;
 mod real_env;
@@ -146,7 +147,9 @@ fn hold(
         return std::process::ExitCode::FAILURE;
     };
     let floor = cfg.build_lock.short.stop_below_mib;
+    let lock = cfg.build_lock.clone();
     let at_most = at_most.map(std::time::Duration::from_secs);
+    let came = std::time::Instant::now();
     let slot = match RealEnv::new(cfg).hold_a_place(
         name,
         need_mib,
@@ -160,6 +163,7 @@ fn hold(
             return std::process::ExitCode::FAILURE;
         }
     };
+    let began = std::time::Instant::now();
     let mut run = std::process::Command::new(program);
     run.args(args);
     let ended = match at_most {
@@ -172,25 +176,41 @@ fn hold(
             &real_env::available_mib,
         ),
     };
-    match ended {
+    let code = match ended {
         Ok(short::End::OutOfTime) => {
             tracing::error!(?at_most, "hold: stopped, its time is over");
-            std::process::ExitCode::from(124)
+            124
         }
         Ok(short::End::OutOfMemory(free)) => {
             tracing::error!(free_mib = free, floor_mib = floor, "hold: stopped, memory is short");
-            std::process::ExitCode::from(75)
+            75
         }
         Ok(short::End::Itself(status)) => {
             use std::os::unix::process::ExitStatusExt;
             let code = status.code().or_else(|| status.signal().map(|s| 128 + s)).unwrap_or(1);
-            std::process::ExitCode::from(u8::try_from(code).unwrap_or(1))
+            u8::try_from(code).unwrap_or(1)
         }
         Err(e) => {
             tracing::error!(error = %e, %program, "hold: could not start");
-            std::process::ExitCode::from(127)
+            127
+        }
+    };
+    if lock.enabled {
+        let ending = endings::Ending {
+            name: name.to_owned(),
+            ended_at: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |since| since.as_secs()),
+            waited_seconds: began.duration_since(came).as_secs(),
+            ran_seconds: began.elapsed().as_secs(),
+            code,
+        };
+        if let Err(e) = endings::tell(std::path::Path::new(&lock.path), &ending, lock.kept_endings) {
+            tracing::warn!(error = %e, "hold: how it ended could not be written down");
         }
     }
+    drop(slot);
+    std::process::ExitCode::from(code)
 }
 
 fn hand_switch(cfg: &SentinelaConfig, rev: &str) -> std::process::ExitCode {

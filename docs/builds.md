@@ -49,6 +49,12 @@ seven jobs for 20 minutes on an idle machine.
 It leads its own process group: Ctrl-C on a `hold --at-most` ends the `hold` and
 not the command.
 
+## A command says how it ended
+
+`build_lock.kept_endings: N` keeps the last N endings in `<path>.ended`
+(`sentinela/src/endings.rs`): the name, when, how long it waited and ran, and
+its exit code. Whoever waits for a job reads that and asks nobody. `0` is off.
+
 ## The evaluation runs apart from the build
 
 nix holds a whole evaluation in memory until its build ends: 17 GB for 2.5 hours
