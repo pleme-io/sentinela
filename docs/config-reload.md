@@ -1,3 +1,8 @@
+---
+kind: explanation
+checked: 2026-12-06
+---
+
 # A new config is loaded by exiting between ticks
 
 The service manager never restarts this daemon on activation (it performs the

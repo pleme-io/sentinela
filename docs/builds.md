@@ -1,3 +1,10 @@
+---
+kind: reference
+watches: sentinela/src/turns.rs, sentinela/src/left_build.rs
+checked: 2027-01-01
+seal: 07fba00295e1
+---
+
 # Builds: the lock, and a build left behind
 
 Up: [CLAUDE.md](../CLAUDE.md)

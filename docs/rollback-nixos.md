@@ -1,3 +1,10 @@
+---
+kind: explanation
+watches: sentinela/src/real_env.rs
+checked: 2027-01-01
+seal: 818816c648d9
+---
+
 # Rollback on NixOS
 
 Up: [CLAUDE.md](../CLAUDE.md)

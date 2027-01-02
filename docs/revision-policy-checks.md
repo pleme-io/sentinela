@@ -1,3 +1,10 @@
+---
+kind: reference
+watches: sentinela-core/src/checks.rs
+checked: 2026-10-26
+seal: 64bb4f82354f
+---
+
 # Revision policy `green`: check reads
 
 Answers are cached per revision: green and red forever, pending and blind for

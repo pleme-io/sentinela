@@ -1,3 +1,10 @@
+---
+kind: reference
+watches: sentinela-core/src/quiet.rs
+checked: 2026-10-27
+seal: e6bfb898e69a
+---
+
 # Quiet window: a build starts only on a HEAD that stopped moving
 
 `head_quiet_seconds` (default 600, `0` = build every new HEAD at once, the

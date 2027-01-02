@@ -1,3 +1,10 @@
+---
+kind: reference
+watches: sentinela-core/src/deploy_path.rs
+checked: 2026-12-31
+seal: f234e232e8dc
+---
+
 # Deploy source: the flake (default), the gate's store path, or an armed one
 
 `deploy_source:` (`sentinela-config::DeploySourceConfig`, tagged `kind:`).
