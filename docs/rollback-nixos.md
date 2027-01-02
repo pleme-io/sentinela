@@ -1,8 +1,8 @@
 ---
 kind: explanation
-watches: sentinela/src/real_env.rs
-checked: 2027-01-01
-seal: 818816c648d9
+watches: sentinela/src/real_env.rs#rollback_steps, sentinela/src/real_env.rs#running_generation, sentinela-core/src/switch_units.rs#only_ignored_units_failed
+checked: 2027-01-02
+seal: 795636ec127c
 ---
 
 # Rollback on NixOS
