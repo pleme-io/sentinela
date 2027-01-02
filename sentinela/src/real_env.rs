@@ -3689,6 +3689,7 @@ pub mod tests {
 
     #[test]
     fn a_switch_whose_failed_units_do_not_count_has_switched() {
+        let _fork_free = fork_free();
         let dir = std::env::temp_dir().join(format!("sentinela-verdict-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let says = |units: &str| RollbackStep {
